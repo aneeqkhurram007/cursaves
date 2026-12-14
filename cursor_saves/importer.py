@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, unquote
@@ -307,6 +308,278 @@ def _init_workspace_db(db_path: Path):
     conn.close()
 
 
+_MAX_SAMPLE_MISMATCH_IDS = 5
+
+
+@dataclass(frozen=True)
+class ConflictDiagnostics:
+    """Read-only diagnostic details for a local-vs-incoming conflict check."""
+
+    status: str
+    reason: str
+    local_bubble_count: int = 0
+    incoming_bubble_count: int = 0
+    shared_bubble_count: int = 0
+    local_only_bubble_count: int = 0
+    incoming_only_bubble_count: int = 0
+    mismatched_payload_count: int = 0
+    mismatched_payload_sample_ids: tuple[str, ...] = ()
+    local_header_count: int = 0
+    incoming_header_count: int = 0
+    local_only_header_count: int = 0
+    incoming_only_header_count: int = 0
+
+
+def format_conflict_diagnostics(diag: ConflictDiagnostics) -> str:
+    """Format ConflictDiagnostics as concise multi-line text for CLI output.
+
+    Shows counts, the exact triggering condition, and (when payload hashes
+    differ) only a small sample of bubble IDs — never conversation content.
+    """
+    lines = [
+        "  Conflict diagnostics:",
+        f"    Condition:         {diag.reason}",
+        (
+            f"    Bubble IDs:        local={diag.local_bubble_count}, "
+            f"incoming={diag.incoming_bubble_count}, "
+            f"shared={diag.shared_bubble_count}, "
+            f"local_only={diag.local_only_bubble_count}, "
+            f"incoming_only={diag.incoming_only_bubble_count}"
+        ),
+    ]
+    if diag.mismatched_payload_count > 0:
+        sample_str = ", ".join(diag.mismatched_payload_sample_ids)
+        suffix = (
+            f" (showing {len(diag.mismatched_payload_sample_ids)} of "
+            f"{diag.mismatched_payload_count}: {sample_str})"
+            if diag.mismatched_payload_count > len(diag.mismatched_payload_sample_ids)
+            else f" (examples: {sample_str})"
+        )
+        lines.append(
+            f"    Payload hashes:    {diag.mismatched_payload_count} shared ID(s) differ{suffix}"
+        )
+    else:
+        lines.append("    Payload hashes:    0 shared ID(s) differ")
+
+    lines.append(
+        f"    Header IDs:        local={diag.local_header_count}, "
+        f"incoming={diag.incoming_header_count}, "
+        f"local_only={diag.local_only_header_count}, "
+        f"incoming_only={diag.incoming_only_header_count}"
+    )
+    return "\n".join(lines)
+
+
+def _check_conflict_detailed(
+    global_db_path: Path,
+    composer_id: str,
+    incoming_bubble_ids: set[str],
+    incoming_header_ids: Optional[set[str]] = None,
+    incoming_bubbles: Optional[dict[str, Any]] = None,
+    incoming_composer_data: Optional[dict[str, Any]] = None,
+) -> ConflictDiagnostics:
+    """Compare local chat state against incoming snapshot and return full diagnostics.
+
+    Read-only: inspects a temporary copy of ``global_db_path`` via ``CursorDB``
+    and never modifies any database.
+    """
+    inc_header_ids = set(incoming_header_ids) if incoming_header_ids else set()
+
+    if not global_db_path.exists():
+        return ConflictDiagnostics(
+            status="new",
+            reason="global_db_not_found",
+            incoming_bubble_count=len(incoming_bubble_ids),
+            incoming_only_bubble_count=len(incoming_bubble_ids),
+            incoming_header_count=len(inc_header_ids),
+            incoming_only_header_count=len(inc_header_ids),
+        )
+
+    with db.CursorDB(global_db_path) as cdb:
+        local_keys = cdb.list_keys(f"bubbleId:{composer_id}:")
+        local_data = cdb.get_json(f"composerData:{composer_id}")
+
+        if not local_keys and local_data is None:
+            return ConflictDiagnostics(
+                status="new",
+                reason="conversation_not_in_local_db",
+                incoming_bubble_count=len(incoming_bubble_ids),
+                incoming_only_bubble_count=len(incoming_bubble_ids),
+                incoming_header_count=len(inc_header_ids),
+                incoming_only_header_count=len(inc_header_ids),
+            )
+
+        prefix_len = len(f"bubbleId:{composer_id}:")
+        local_bubble_ids = {k[prefix_len:] for k in local_keys}
+        local_header_ids = content.extract_header_ids(local_data)
+
+        shared_bubbles = local_bubble_ids & incoming_bubble_ids
+        local_only_bubbles = local_bubble_ids - incoming_bubble_ids
+        incoming_only_bubbles = incoming_bubble_ids - local_bubble_ids
+
+        local_only_headers = local_header_ids - inc_header_ids
+        incoming_only_headers = inc_header_ids - local_header_ids
+
+        def _make_diag(
+            status: str,
+            reason: str,
+            mismatched_ids: Optional[list[str]] = None,
+        ) -> ConflictDiagnostics:
+            mismatched = mismatched_ids or []
+            return ConflictDiagnostics(
+                status=status,
+                reason=reason,
+                local_bubble_count=len(local_bubble_ids),
+                incoming_bubble_count=len(incoming_bubble_ids),
+                shared_bubble_count=len(shared_bubbles),
+                local_only_bubble_count=len(local_only_bubbles),
+                incoming_only_bubble_count=len(incoming_only_bubbles),
+                mismatched_payload_count=len(mismatched),
+                mismatched_payload_sample_ids=tuple(mismatched[:_MAX_SAMPLE_MISMATCH_IDS]),
+                local_header_count=len(local_header_ids),
+                incoming_header_count=len(inc_header_ids),
+                local_only_header_count=len(local_only_headers),
+                incoming_only_header_count=len(incoming_only_headers),
+            )
+
+        local_cmap = (
+            local_data.get("conversationMap")
+            if isinstance(local_data, dict) and isinstance(local_data.get("conversationMap"), dict)
+            else {}
+        )
+        inc_cmap = (
+            incoming_composer_data.get("conversationMap")
+            if isinstance(incoming_composer_data, dict)
+            and isinstance(incoming_composer_data.get("conversationMap"), dict)
+            else {}
+        )
+
+        # Case 1: Both sides have bubble IDs (primary path)
+        if local_bubble_ids and incoming_bubble_ids:
+            mismatched_bubble_ids: list[str] = []
+            if incoming_bubbles is not None:
+                for bid in sorted(shared_bubbles):
+                    local_bubble = cdb.get_json(f"bubbleId:{composer_id}:{bid}")
+                    inc_bubble = incoming_bubbles.get(bid)
+                    if content.canonical_json_hash(local_bubble) != content.canonical_json_hash(inc_bubble):
+                        mismatched_bubble_ids.append(bid)
+
+            if mismatched_bubble_ids:
+                return _make_diag(
+                    "diverged",
+                    "shared_bubble_payload_hash_mismatch",
+                    mismatched_bubble_ids,
+                )
+
+            if local_only_bubbles and incoming_only_bubbles:
+                return _make_diag("diverged", "both_sides_have_unique_bubble_ids")
+            if local_only_bubbles:
+                return _make_diag("local_ahead", "local_has_additional_bubble_ids")
+            if incoming_only_bubbles:
+                return _make_diag("incoming_newer", "incoming_has_additional_bubble_ids")
+
+            # Same bubble IDs and matching payloads: check header IDs as tie-breaker
+            if local_only_headers and incoming_only_headers:
+                return _make_diag("diverged", "both_sides_have_unique_header_ids")
+            if incoming_only_headers:
+                return _make_diag("incoming_newer", "incoming_has_additional_header_ids")
+            if local_only_headers:
+                return _make_diag("local_ahead", "local_has_additional_header_ids")
+            return _make_diag("identical", "identical_bubbles_and_headers")
+
+        # Case 2: Local has bubbles, incoming has NO bubbles
+        if local_bubble_ids and not incoming_bubble_ids:
+            if inc_header_ids:
+                local_known = local_bubble_ids | local_header_ids
+                if inc_header_ids - local_known:
+                    return _make_diag(
+                        "diverged",
+                        "incoming_headers_contain_ids_missing_from_local_bubbles",
+                    )
+                return _make_diag("local_ahead", "local_bubbles_cover_incoming_headers")
+            if inc_cmap:
+                inc_map_ids = set(inc_cmap.keys())
+                if inc_map_ids - local_bubble_ids:
+                    return _make_diag(
+                        "diverged",
+                        "incoming_conversation_map_contains_ids_missing_from_local_bubbles",
+                    )
+                return _make_diag("local_ahead", "local_bubbles_cover_incoming_conversation_map")
+            # Incoming has no bubbles, no headers, and no conversationMap -> cannot safely overwrite
+            return _make_diag("ambiguous", "incoming_has_no_comparable_ids")
+
+        # Case 3: Local has NO bubbles, incoming has bubbles
+        if not local_bubble_ids and incoming_bubble_ids:
+            if local_header_ids:
+                if local_header_ids - incoming_bubble_ids:
+                    return _make_diag(
+                        "diverged",
+                        "local_headers_contain_ids_missing_from_incoming_bubbles",
+                    )
+                return _make_diag("incoming_newer", "incoming_bubbles_cover_local_headers")
+            if local_cmap:
+                local_map_ids = set(local_cmap.keys())
+                if local_map_ids - incoming_bubble_ids:
+                    return _make_diag(
+                        "diverged",
+                        "local_conversation_map_contains_ids_missing_from_incoming_bubbles",
+                    )
+                return _make_diag("incoming_newer", "incoming_bubbles_cover_local_conversation_map")
+            # Local only had an empty composerData stub with no content
+            return _make_diag("incoming_newer", "local_stub_has_no_bubbles_or_headers")
+
+        # Case 4: Neither side has bubble IDs — use header IDs fallback
+        if local_header_ids or inc_header_ids:
+            if local_only_headers and incoming_only_headers:
+                return _make_diag("diverged", "both_sides_have_unique_header_ids")
+            if local_only_headers:
+                return _make_diag("local_ahead", "local_has_additional_header_ids")
+            if incoming_only_headers:
+                return _make_diag("incoming_newer", "incoming_has_additional_header_ids")
+
+            # Same header IDs: verify payload equality when conversationMap/composerData available
+            if local_cmap or inc_cmap:
+                if content.canonical_json_hash(local_cmap) != content.canonical_json_hash(inc_cmap):
+                    return _make_diag("diverged", "conversation_map_payload_hash_mismatch")
+            elif incoming_composer_data is not None and local_data is not None:
+                if content.canonical_json_hash(
+                    local_data.get("fullConversationHeadersOnly")
+                ) != content.canonical_json_hash(
+                    incoming_composer_data.get("fullConversationHeadersOnly")
+                ):
+                    return _make_diag("diverged", "header_list_payload_hash_mismatch")
+            return _make_diag("identical", "identical_headers")
+
+        # Case 5: Both bubble IDs and header IDs are empty — check legacy conversationMap
+        if local_cmap or inc_cmap:
+            local_map_ids = set(local_cmap.keys())
+            inc_map_ids = set(inc_cmap.keys())
+            shared_map = local_map_ids & inc_map_ids
+            mismatched_map_ids = [
+                mid
+                for mid in sorted(shared_map)
+                if content.canonical_json_hash(local_cmap[mid]) != content.canonical_json_hash(inc_cmap[mid])
+            ]
+            if mismatched_map_ids:
+                return _make_diag(
+                    "diverged",
+                    "shared_conversation_map_payload_hash_mismatch",
+                    mismatched_map_ids,
+                )
+            local_only = local_map_ids - inc_map_ids
+            incoming_only = inc_map_ids - local_map_ids
+            if local_only and incoming_only:
+                return _make_diag("diverged", "both_sides_have_unique_conversation_map_ids")
+            if local_only:
+                return _make_diag("local_ahead", "local_has_additional_conversation_map_ids")
+            if incoming_only:
+                return _make_diag("incoming_newer", "incoming_has_additional_conversation_map_ids")
+            return _make_diag("identical", "identical_conversation_map")
+
+        # Both sides have zero comparable IDs — never claim identical or overwrite blindly
+        return _make_diag("ambiguous", "no_comparable_ids_on_either_side")
+
+
 def _check_conflict(
     global_db_path: Path,
     composer_id: str,
@@ -334,137 +607,14 @@ def _check_conflict(
       "diverged"       - each side has unique IDs or overlapping IDs have differing payloads
       "ambiguous"      - neither side has comparable IDs/hashes to decide safely
     """
-    if not global_db_path.exists():
-        return "new"
-
-    with db.CursorDB(global_db_path) as cdb:
-        local_keys = cdb.list_keys(f"bubbleId:{composer_id}:")
-        local_data = cdb.get_json(f"composerData:{composer_id}")
-
-        if not local_keys and local_data is None:
-            return "new"
-
-        prefix_len = len(f"bubbleId:{composer_id}:")
-        local_bubble_ids = {k[prefix_len:] for k in local_keys}
-        local_header_ids = content.extract_header_ids(local_data)
-        inc_header_ids = set(incoming_header_ids) if incoming_header_ids else set()
-
-        local_cmap = (
-            local_data.get("conversationMap")
-            if isinstance(local_data, dict) and isinstance(local_data.get("conversationMap"), dict)
-            else {}
-        )
-        inc_cmap = (
-            incoming_composer_data.get("conversationMap")
-            if isinstance(incoming_composer_data, dict)
-            and isinstance(incoming_composer_data.get("conversationMap"), dict)
-            else {}
-        )
-
-        # Case 1: Both sides have bubble IDs (primary path)
-        if local_bubble_ids and incoming_bubble_ids:
-            shared = local_bubble_ids & incoming_bubble_ids
-            if incoming_bubbles is not None:
-                for bid in sorted(shared):
-                    local_bubble = cdb.get_json(f"bubbleId:{composer_id}:{bid}")
-                    inc_bubble = incoming_bubbles.get(bid)
-                    if content.canonical_json_hash(local_bubble) != content.canonical_json_hash(inc_bubble):
-                        return "diverged"
-
-            local_only_bubbles = local_bubble_ids - incoming_bubble_ids
-            incoming_only_bubbles = incoming_bubble_ids - local_bubble_ids
-
-            if local_only_bubbles and incoming_only_bubbles:
-                return "diverged"
-            if local_only_bubbles:
-                return "local_ahead"
-            if incoming_only_bubbles:
-                return "incoming_newer"
-
-            # Same bubble IDs and matching payloads: check header IDs as tie-breaker
-            local_only_headers = local_header_ids - inc_header_ids
-            incoming_only_headers = inc_header_ids - local_header_ids
-            if local_only_headers and incoming_only_headers:
-                return "diverged"
-            if incoming_only_headers:
-                return "incoming_newer"
-            if local_only_headers:
-                return "local_ahead"
-            return "identical"
-
-        # Case 2: Local has bubbles, incoming has NO bubbles
-        if local_bubble_ids and not incoming_bubble_ids:
-            if inc_header_ids:
-                local_known = local_bubble_ids | local_header_ids
-                if inc_header_ids - local_known:
-                    return "diverged"
-                return "local_ahead"
-            if inc_cmap:
-                inc_map_ids = set(inc_cmap.keys())
-                if inc_map_ids - local_bubble_ids:
-                    return "diverged"
-                return "local_ahead"
-            # Incoming has no bubbles, no headers, and no conversationMap -> cannot safely overwrite
-            return "ambiguous"
-
-        # Case 3: Local has NO bubbles, incoming has bubbles
-        if not local_bubble_ids and incoming_bubble_ids:
-            if local_header_ids:
-                if local_header_ids - incoming_bubble_ids:
-                    return "diverged"
-                return "incoming_newer"
-            if local_cmap:
-                local_map_ids = set(local_cmap.keys())
-                if local_map_ids - incoming_bubble_ids:
-                    return "diverged"
-                return "incoming_newer"
-            # Local only had an empty composerData stub with no content
-            return "incoming_newer"
-
-        # Case 4: Neither side has bubble IDs — use header IDs fallback
-        if local_header_ids or inc_header_ids:
-            local_only = local_header_ids - inc_header_ids
-            incoming_only = inc_header_ids - local_header_ids
-            if local_only and incoming_only:
-                return "diverged"
-            if local_only:
-                return "local_ahead"
-            if incoming_only:
-                return "incoming_newer"
-
-            # Same header IDs: verify payload equality when conversationMap/composerData available
-            if local_cmap or inc_cmap:
-                if content.canonical_json_hash(local_cmap) != content.canonical_json_hash(inc_cmap):
-                    return "diverged"
-            elif incoming_composer_data is not None and local_data is not None:
-                if content.canonical_json_hash(
-                    local_data.get("fullConversationHeadersOnly")
-                ) != content.canonical_json_hash(
-                    incoming_composer_data.get("fullConversationHeadersOnly")
-                ):
-                    return "diverged"
-            return "identical"
-
-        # Case 5: Both bubble IDs and header IDs are empty — check legacy conversationMap
-        if local_cmap or inc_cmap:
-            local_map_ids = set(local_cmap.keys())
-            inc_map_ids = set(inc_cmap.keys())
-            shared_map = local_map_ids & inc_map_ids
-            for mid in sorted(shared_map):
-                if content.canonical_json_hash(local_cmap[mid]) != content.canonical_json_hash(inc_cmap[mid]):
-                    return "diverged"
-            local_only = local_map_ids - inc_map_ids
-            incoming_only = inc_map_ids - local_map_ids
-            if local_only and incoming_only:
-                return "diverged"
-            if local_only:
-                return "local_ahead"
-            if incoming_only:
-                return "incoming_newer"
-            return "identical"
-
-        # Both sides have zero comparable IDs — never claim identical or overwrite blindly
-        return "ambiguous"
+    return _check_conflict_detailed(
+        global_db_path,
+        composer_id,
+        incoming_bubble_ids,
+        incoming_header_ids=incoming_header_ids,
+        incoming_bubbles=incoming_bubbles,
+        incoming_composer_data=incoming_composer_data,
+    ).status
 
 
 def _restore_transcript(
@@ -604,7 +754,7 @@ def import_snapshot(
     global_db_path = paths.get_global_db_path()
     incoming_bubble_ids = set(bubble_entries.keys())
     incoming_header_ids = content.extract_header_ids(composer_data)
-    conflict = _check_conflict(
+    conflict_diag = _check_conflict_detailed(
         global_db_path,
         composer_id,
         incoming_bubble_ids,
@@ -612,6 +762,7 @@ def import_snapshot(
         incoming_bubbles=bubble_entries if bubble_entries else None,
         incoming_composer_data=composer_data,
     )
+    conflict = conflict_diag.status
     chat_name = composer_data.get("name") or "Untitled"
     source_label = snapshot.get("sourceHost") or snapshot.get("sourceMachine") or "remote"
     snap_count = snap_summary.primary_count
@@ -637,6 +788,7 @@ def import_snapshot(
             f"divergent content or conflicting payloads for composer {composer_id[:12]}...",
             file=sys.stderr,
         )
+        print(format_conflict_diagnostics(conflict_diag), file=sys.stderr)
         print(
             "  Local conversation was left untouched because partial ID remapping is unsafe.",
             file=sys.stderr,
@@ -649,6 +801,7 @@ def import_snapshot(
             f"incoming content for composer {composer_id[:12]}...; local data preserved.",
             file=sys.stderr,
         )
+        print(format_conflict_diagnostics(conflict_diag), file=sys.stderr)
         return False
 
     if conflict == "new":

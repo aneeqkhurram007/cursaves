@@ -793,5 +793,152 @@ class TestSyncStatusAndPrefixSafety(unittest.TestCase):
                 self.assertEqual(keys, ["bubbleId:task-toolu_123:b1"])
 
 
+class TestConflictDiagnostics(unittest.TestCase):
+    """Tests for read-only conflict diagnostic reporting and exact divergence reasons."""
+
+    def _seed_local(
+        self,
+        env: TempCursorEnv,
+        cid: str,
+        bubbles: dict[str, dict],
+        headers: list[dict] | None = None,
+    ) -> None:
+        cd = {
+            "composerId": cid,
+            "name": "Diag Chat",
+            "fullConversationHeadersOnly": headers or [],
+        }
+        items: list[tuple[str, str]] = [
+            (f"composerData:{cid}", json.dumps(cd, separators=(",", ":"))),
+        ]
+        for bid, bval in bubbles.items():
+            items.append((f"bubbleId:{cid}:{bid}", json.dumps(bval, separators=(",", ":"))))
+        with db.CursorDB(env.global_db) as cdb:
+            cdb.write_batch(items)
+
+    def test_diag_shared_payload_hash_mismatch_caps_samples_and_hides_content(self):
+        cid = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeee01"
+        local_bubbles = {f"b{i:02d}": {"text": f"SECRET_LOCAL_CONTENT_{i}"} for i in range(8)}
+        inc_bubbles = {
+            f"b{i:02d}": {
+                "text": f"SECRET_LOCAL_CONTENT_{i}" if i == 0 else f"SECRET_REMOTE_CONTENT_{i}"
+            }
+            for i in range(8)
+        }
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws_diag1", "/tmp/proj")
+            self._seed_local(env, cid, local_bubbles)
+            diag = importer._check_conflict_detailed(
+                env.global_db,
+                cid,
+                set(inc_bubbles.keys()),
+                set(),
+                incoming_bubbles=inc_bubbles,
+            )
+            self.assertEqual(diag.status, "diverged")
+            self.assertEqual(diag.reason, "shared_bubble_payload_hash_mismatch")
+            self.assertEqual(diag.local_bubble_count, 8)
+            self.assertEqual(diag.incoming_bubble_count, 8)
+            self.assertEqual(diag.shared_bubble_count, 8)
+            self.assertEqual(diag.local_only_bubble_count, 0)
+            self.assertEqual(diag.incoming_only_bubble_count, 0)
+            self.assertEqual(diag.mismatched_payload_count, 7)
+            self.assertEqual(diag.mismatched_payload_sample_ids, ("b01", "b02", "b03", "b04", "b05"))
+
+            formatted = importer.format_conflict_diagnostics(diag)
+            self.assertIn("shared_bubble_payload_hash_mismatch", formatted)
+            self.assertIn("7 shared ID(s) differ", formatted)
+            self.assertIn("b01, b02, b03, b04, b05", formatted)
+            self.assertNotIn("SECRET_LOCAL_CONTENT", formatted)
+            self.assertNotIn("SECRET_REMOTE_CONTENT", formatted)
+
+            # Verify import_snapshot prints diagnostics to stderr on refusal
+            snap = _base_snapshot(composer_id=cid, bubbles=inc_bubbles, source_path="/tmp/proj")
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+            import io
+            from contextlib import redirect_stderr
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                ok = importer.import_snapshot(p, "/tmp/proj", target_workspace_dir=ws_dir)
+            self.assertFalse(ok)
+            stderr_text = err_buf.getvalue()
+            self.assertIn("Conflict diagnostics:", stderr_text)
+            self.assertIn("shared_bubble_payload_hash_mismatch", stderr_text)
+            self.assertNotIn("SECRET_LOCAL_CONTENT", stderr_text)
+
+    def test_diag_both_sides_have_unique_bubble_ids(self):
+        cid = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeee02"
+        local_bubbles = {"b1": {"text": "same"}, "b_loc1": {"text": "l1"}, "b_loc2": {"text": "l2"}}
+        inc_bubbles = {"b1": {"text": "same"}, "b_inc1": {"text": "r1"}}
+        with TempCursorEnv() as env:
+            self._seed_local(env, cid, local_bubbles)
+            diag = importer._check_conflict_detailed(
+                env.global_db,
+                cid,
+                set(inc_bubbles.keys()),
+                set(),
+                incoming_bubbles=inc_bubbles,
+            )
+            self.assertEqual(diag.status, "diverged")
+            self.assertEqual(diag.reason, "both_sides_have_unique_bubble_ids")
+            self.assertEqual(diag.local_bubble_count, 3)
+            self.assertEqual(diag.incoming_bubble_count, 2)
+            self.assertEqual(diag.shared_bubble_count, 1)
+            self.assertEqual(diag.local_only_bubble_count, 2)
+            self.assertEqual(diag.incoming_only_bubble_count, 1)
+            self.assertEqual(diag.mismatched_payload_count, 0)
+
+    def test_diag_both_sides_have_unique_header_ids(self):
+        cid = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeee03"
+        shared = {"b1": {"text": "same"}}
+        with TempCursorEnv() as env:
+            self._seed_local(
+                env,
+                cid,
+                shared,
+                headers=[{"bubbleId": "b1", "type": 1}, {"bubbleId": "h_local", "type": 2}],
+            )
+            diag = importer._check_conflict_detailed(
+                env.global_db,
+                cid,
+                set(shared.keys()),
+                incoming_header_ids={"b1", "h_remote_1", "h_remote_2"},
+                incoming_bubbles=shared,
+            )
+            self.assertEqual(diag.status, "diverged")
+            self.assertEqual(diag.reason, "both_sides_have_unique_header_ids")
+            self.assertEqual(diag.local_header_count, 2)
+            self.assertEqual(diag.incoming_header_count, 3)
+            self.assertEqual(diag.local_only_header_count, 1)
+            self.assertEqual(diag.incoming_only_header_count, 2)
+
+    def test_diag_asymmetric_header_and_ambiguous_reasons(self):
+        cid1 = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeee04"
+        cid2 = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeee05"
+        cid3 = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeee06"
+        with TempCursorEnv() as env:
+            self._seed_local(env, cid1, {"b1": {"text": "local"}})
+            d1 = importer._check_conflict_detailed(
+                env.global_db, cid1, set(), incoming_header_ids={"h_new"}
+            )
+            self.assertEqual(d1.status, "diverged")
+            self.assertEqual(d1.reason, "incoming_headers_contain_ids_missing_from_local_bubbles")
+
+            self._seed_local(env, cid2, {}, headers=[{"bubbleId": "h_only_local", "type": 1}])
+            d2 = importer._check_conflict_detailed(
+                env.global_db, cid2, {"b_inc"}, incoming_header_ids=set()
+            )
+            self.assertEqual(d2.status, "diverged")
+            self.assertEqual(d2.reason, "local_headers_contain_ids_missing_from_incoming_bubbles")
+
+            self._seed_local(env, cid3, {}, headers=[])
+            d3 = importer._check_conflict_detailed(
+                env.global_db, cid3, set(), incoming_header_ids=set()
+            )
+            self.assertEqual(d3.status, "ambiguous")
+            self.assertEqual(d3.reason, "no_comparable_ids_on_either_side")
+
+
 if __name__ == "__main__":
     unittest.main()
