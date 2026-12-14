@@ -2128,6 +2128,51 @@ class TestSandboxAndPreflight(unittest.TestCase):
             self.assertFalse(Path(created_dirs[0]).exists())
 
 
+    def test_list_all_workspaces_sandbox_symlink_isolation(self):
+        project_path = "/Users/dev/list-ws-app"
+
+        with tempfile.TemporaryDirectory(prefix="cursaves-lws-") as tmp:
+            tmp_path = Path(tmp)
+            outside = tmp_path / "outside"
+            outside.mkdir()
+            outside_ws = outside / "outside_ws"
+            outside_ws.mkdir()
+            outside_ws_json = outside_ws / "workspace.json"
+            outside_ws_json.write_text(
+                json.dumps({"folder": f"file://{project_path}"}), encoding="utf-8"
+            )
+            _create_empty_vscdb(outside_ws / "state.vscdb")
+
+            # 1. Normal workspace inside sandbox resolves successfully
+            sb_ok = tmp_path / "sb_ok"
+            self._make_sandbox_tree(sb_ok, "ws_normal", project_path, create_transcript_dir=False)
+            with paths.sandbox_context(sb_ok):
+                found = paths.list_all_workspaces()
+                self.assertEqual(len(found), 1)
+                self.assertEqual(found[0]["workspace_dir"].name, "ws_normal")
+                self.assertEqual(found[0]["path"], project_path)
+
+            # 2. Workspace directory symlink pointing outside sandbox raises SandboxViolationError
+            sb_ws_sym = tmp_path / "sb_ws_sym"
+            (sb_ws_sym / "User" / "globalStorage").mkdir(parents=True)
+            (sb_ws_sym / "User" / "workspaceStorage").mkdir(parents=True)
+            os.symlink(outside_ws, sb_ws_sym / "User" / "workspaceStorage" / "ws_link")
+            with paths.sandbox_context(sb_ws_sym):
+                with self.assertRaises(paths.SandboxViolationError):
+                    paths.list_all_workspaces()
+
+            # 3. workspace.json symlink pointing outside sandbox raises SandboxViolationError before reading
+            sb_json_sym = tmp_path / "sb_json_sym"
+            _, ws_dir, _ = self._make_sandbox_tree(
+                sb_json_sym, "ws_json_link", project_path, create_transcript_dir=False
+            )
+            (ws_dir / "workspace.json").unlink()
+            os.symlink(outside_ws_json, ws_dir / "workspace.json")
+            with paths.sandbox_context(sb_json_sym):
+                with self.assertRaises(paths.SandboxViolationError):
+                    paths.list_all_workspaces()
+
+
 class TestBackupDBIntegrity(unittest.TestCase):
     """Tests for SQLite online backup API integrity in db.backup_db()."""
 

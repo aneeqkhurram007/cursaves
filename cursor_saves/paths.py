@@ -350,9 +350,22 @@ def list_all_workspaces() -> list[dict]:
 
     workspaces = []
     for ws_dir in ws_storage.iterdir():
+        if _sandbox_root is not None:
+            if ws_dir.is_symlink():
+                raise SandboxViolationError(
+                    f"Refusing operation: workspace_dir '{ws_dir}' is a symlink inside sandbox root '{_sandbox_root}'"
+                )
+            assert_path_in_sandbox(ws_dir, "workspace_dir")
         if not ws_dir.is_dir():
             continue
         ws_json = ws_dir / "workspace.json"
+        if _sandbox_root is not None:
+            if ws_json.exists() or ws_json.is_symlink():
+                assert_path_in_sandbox(ws_json, "workspace_metadata")
+                if ws_json.is_symlink() or not ws_json.is_file():
+                    raise SandboxViolationError(
+                        f"Refusing operation: workspace_metadata '{ws_json}' must be a regular non-symlink file"
+                    )
         if not ws_json.exists():
             continue
         try:
