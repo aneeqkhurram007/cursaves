@@ -3,11 +3,13 @@
 import gzip
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, unquote
@@ -134,9 +136,11 @@ def is_cursor_running() -> bool:
         if result.returncode != 0:
             return False
         for line in result.stdout.splitlines():
-            if "Cursor.app/Contents/MacOS/Cursor" in line \
-                    and "Helper" not in line \
-                    and "Frameworks" not in line:
+            is_main_app = (
+                "Cursor.app/Contents/MacOS/Cursor" in line
+                or "Grok Build.app/Contents/MacOS/" in line
+            )
+            if is_main_app and "Helper" not in line and "Frameworks" not in line:
                 return True
         return False
     except FileNotFoundError:
@@ -162,13 +166,44 @@ def _strip_trailing_separators(path: str) -> str:
     return path.rstrip("/\\")
 
 
-def _rewrite_path_string(value: str, old_prefix: str, new_prefix: str) -> str:
+def _get_workspace_remote_authority(ws_dir: Optional[Path]) -> Optional[str]:
+    """Return the raw remote authority if ``ws_dir`` is a ``vscode-remote://`` workspace, else None."""
+    if ws_dir is None:
+        return None
+    ws_json = ws_dir / "workspace.json"
+    if not ws_json.exists():
+        return None
+    try:
+        data = json.loads(ws_json.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+    folder_uri = data.get("folder", data.get("workspace", ""))
+    if isinstance(folder_uri, str) and folder_uri.startswith("vscode-remote://"):
+        parts = folder_uri.split("/", 3)
+        if len(parts) >= 3 and parts[2]:
+            return parts[2]
+    return None
+
+
+def _rewrite_path_string(
+    value: str,
+    old_prefix: str,
+    new_prefix: str,
+    target_remote_authority: Optional[str] = None,
+) -> str:
     """Boundary-aware explicit path rewriting for a single string value.
 
     Only rewrites strings that represent an exact project path, a subpath
     beneath the project path, or a ``file://`` / ``vscode-remote://`` URI
     rooted at the project path. Does not rewrite arbitrary prose or sibling
     directories (e.g., ``/Users/a/app`` will not match ``/Users/a/app-v2``).
+
+    For ``vscode-remote://`` URIs referencing ``old_prefix``:
+      - When targeting a local workspace (``target_remote_authority is None``),
+        converts to a valid local ``file://`` URI rather than emitting an
+        invalid hybrid ``vscode-remote://wsl+.../Users/...`` URI.
+      - When targeting a remote workspace (``target_remote_authority`` set),
+        rewrites to ``vscode-remote://{target_remote_authority}{new_path}``.
     """
     old_clean = _strip_trailing_separators(old_prefix)
     new_clean = _strip_trailing_separators(new_prefix)
@@ -198,6 +233,11 @@ def _rewrite_path_string(value: str, old_prefix: str, new_prefix: str) -> str:
             matched_rel = candidate[len(old_posix) + 1:]
 
         if matched_rel is not None:
+            if target_remote_authority and not _is_windows_drive_path(new_posix):
+                rebuilt_remote = new_posix + (f"/{matched_rel}" if matched_rel else "")
+                if had_encoded_spaces:
+                    rebuilt_remote = quote(rebuilt_remote, safe="/:")
+                return f"vscode-remote://{target_remote_authority}{rebuilt_remote}"
             if _is_windows_drive_path(new_posix):
                 rebuilt = "/" + new_posix + (f"/{matched_rel}" if matched_rel else "")
             else:
@@ -212,7 +252,6 @@ def _rewrite_path_string(value: str, old_prefix: str, new_prefix: str) -> str:
         parts = value.split("/", 3)
         if len(parts) < 4:
             return value
-        authority = parts[2]
         remote_path = "/" + parts[3]
         decoded_remote = unquote(remote_path)
         had_encoded_spaces = "%20" in remote_path
@@ -224,13 +263,23 @@ def _rewrite_path_string(value: str, old_prefix: str, new_prefix: str) -> str:
             matched_rel = decoded_remote[len(old_posix) + 1:]
 
         if matched_rel is not None:
-            # Do not blindly rewrite a POSIX remote URI into a Windows drive path
+            if target_remote_authority:
+                if _is_windows_drive_path(new_posix):
+                    return value
+                rebuilt_path = new_posix + (f"/{matched_rel}" if matched_rel else "")
+                if had_encoded_spaces:
+                    rebuilt_path = quote(rebuilt_path, safe="/:")
+                return f"vscode-remote://{target_remote_authority}{rebuilt_path}"
+
+            # Local destination workspace: emit a valid file:// URI, never a
+            # broken hybrid vscode-remote://<source-host>/<local-path> URI.
             if _is_windows_drive_path(new_posix):
-                return value
-            rebuilt_path = new_posix + (f"/{matched_rel}" if matched_rel else "")
+                rebuilt = "/" + new_posix + (f"/{matched_rel}" if matched_rel else "")
+            else:
+                rebuilt = new_posix + (f"/{matched_rel}" if matched_rel else "")
             if had_encoded_spaces:
-                rebuilt_path = quote(rebuilt_path, safe="/:")
-            return f"vscode-remote://{authority}{rebuilt_path}"
+                rebuilt = quote(rebuilt, safe="/:")
+            return "file://" + rebuilt
         return value
 
     # 3. Direct filesystem path (exact match or subpath at separator boundary)
@@ -249,23 +298,88 @@ def _rewrite_path_string(value: str, old_prefix: str, new_prefix: str) -> str:
     return value
 
 
-def rewrite_paths(data: Any, old_prefix: str, new_prefix: str) -> Any:
+def _is_matching_vscode_remote_uri_dict(
+    data: dict,
+    old_prefix: str,
+) -> bool:
+    """Return True if ``data`` is a structured VS Code URI dict with scheme
+    ``vscode-remote`` whose path/fsPath/external targets ``old_prefix``."""
+    if data.get("scheme") != "vscode-remote":
+        return False
+    old_clean = _strip_trailing_separators(old_prefix)
+    if not old_clean:
+        return False
+    old_posix = old_clean.replace("\\", "/")
+    for key in ("path", "fsPath"):
+        val = data.get(key)
+        if isinstance(val, str):
+            norm = val.replace("\\", "/")
+            if norm == old_posix or norm.startswith(old_posix + "/"):
+                return True
+    ext = data.get("external")
+    if isinstance(ext, str) and ext.startswith("vscode-remote://"):
+        parts = ext.split("/", 3)
+        if len(parts) >= 4:
+            decoded = unquote("/" + parts[3])
+            if decoded == old_posix or decoded.startswith(old_posix + "/"):
+                return True
+    return False
+
+
+def rewrite_paths(
+    data: Any,
+    old_prefix: str,
+    new_prefix: str,
+    target_remote_authority: Optional[str] = None,
+) -> Any:
     """Recursively rewrite absolute project paths in conversation data.
 
-    Uses boundary-aware path/URI matching for explicit ``old_prefix`` ->
-    ``new_prefix`` mapping. Skips binary/encoded fields like
-    ``conversationState`` (base64-encoded protobuf) that should never be
-    modified.
+    Uses field-aware URI dict handling and boundary-aware path/URI matching for
+    explicit ``old_prefix`` -> ``new_prefix`` mapping. Skips binary/encoded
+    fields like ``conversationState`` (base64-encoded protobuf) that should
+    never be modified.
     """
     if isinstance(data, str):
-        return _rewrite_path_string(data, old_prefix, new_prefix)
+        return _rewrite_path_string(
+            data, old_prefix, new_prefix, target_remote_authority=target_remote_authority
+        )
     elif isinstance(data, dict):
+        if _is_matching_vscode_remote_uri_dict(data, old_prefix):
+            rewritten = {
+                k: (
+                    v
+                    if k in _SKIP_REWRITE_KEYS
+                    else rewrite_paths(
+                        v, old_prefix, new_prefix, target_remote_authority=target_remote_authority
+                    )
+                )
+                for k, v in data.items()
+            }
+            if target_remote_authority:
+                rewritten["scheme"] = "vscode-remote"
+                rewritten["authority"] = unquote(target_remote_authority)
+            else:
+                rewritten["scheme"] = "file"
+                rewritten.pop("authority", None)
+            return rewritten
+
         return {
-            k: (v if k in _SKIP_REWRITE_KEYS else rewrite_paths(v, old_prefix, new_prefix))
+            k: (
+                v
+                if k in _SKIP_REWRITE_KEYS
+                else rewrite_paths(
+                    v, old_prefix, new_prefix, target_remote_authority=target_remote_authority
+                )
+            )
             for k, v in data.items()
         }
     elif isinstance(data, list):
-        return [rewrite_paths(item, old_prefix, new_prefix) for item in data]
+        return [
+            rewrite_paths(
+                item, old_prefix, new_prefix, target_remote_authority=target_remote_authority
+            )
+            for item in data
+        ]
     else:
         return data
 
@@ -621,17 +735,21 @@ def _restore_transcript(
     composer_id: str,
     transcript: Optional[str],
     target_project_path: str,
+    replace_existing: bool = False,
 ) -> tuple[bool, str]:
     """Restore a conversation transcript into the native transcript directory if present.
 
-    Does not create arbitrary directories or guess paths. Refuses to overwrite an
-    existing transcript with different content.
+    Does not create arbitrary directories or guess paths. By default
+    (``replace_existing=False``), refuses to overwrite an existing transcript
+    with different content. When ``replace_existing=True``, backs up the
+    existing transcript before atomically replacing it.
 
     Returns ``(ok, status)`` where status is one of:
       - ``"absent"`` (snapshot has no transcript)
       - ``"unsupported_no_dir"`` (target native transcript directory does not exist)
       - ``"identical"`` (existing transcript matches snapshot)
       - ``"restored:<path>"`` (written atomically)
+      - ``"replaced:<path>:backup:<backup_path>"`` (backed up and atomically replaced)
       - ``"conflict:<path>"`` (existing transcript differs; not overwritten)
       - ``"error:<message>"`` (I/O failure)
     """
@@ -642,7 +760,10 @@ def _restore_transcript(
     if transcript_dir is None:
         return True, "unsupported_no_dir"
 
+    paths.assert_path_in_sandbox(transcript_dir, "transcript_dir")
     target_file = transcript_dir / f"{composer_id}.txt"
+    paths.assert_path_in_sandbox(target_file, "transcript_file")
+    backup_file: Optional[Path] = None
     if target_file.exists():
         try:
             existing = target_file.read_text(encoding="utf-8")
@@ -650,7 +771,15 @@ def _restore_transcript(
             return False, f"error:{exc}"
         if existing == transcript:
             return True, "identical"
-        return False, f"conflict:{target_file}"
+        if not replace_existing:
+            return False, f"conflict:{target_file}"
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_file = transcript_dir / f"{composer_id}.txt.backup_{timestamp}"
+        paths.assert_path_in_sandbox(backup_file, "transcript_backup_file")
+        try:
+            shutil.copy2(target_file, backup_file)
+        except OSError as exc:
+            return False, f"error:backup failed: {exc}"
 
     # Atomic write into existing transcript_dir
     tmp_path: Optional[str] = None
@@ -667,8 +796,18 @@ def _restore_transcript(
             tmp.flush()
             os.fsync(tmp.fileno())
             tmp_path = tmp.name
+        paths.assert_path_in_sandbox(Path(tmp_path), "transcript_tmp_file")
         os.replace(tmp_path, target_file)
+        if backup_file is not None:
+            return True, f"replaced:{target_file}:backup:{backup_file}"
         return True, f"restored:{target_file}"
+    except paths.SandboxViolationError:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
     except OSError as exc:
         if tmp_path and os.path.exists(tmp_path):
             try:
@@ -678,11 +817,227 @@ def _restore_transcript(
         return False, f"error:{exc}"
 
 
+def preflight_import(
+    snapshot_path: Path,
+    target_project_path: str,
+    target_workspace_dir: Optional[Path] = None,
+    replace_existing: bool = False,
+) -> dict[str, Any]:
+    """Strictly read-only preflight check for importing a single snapshot.
+
+    Resolves and validates every database, workspace, backup, and transcript
+    path that an import would touch without creating directories, creating
+    database files, or modifying anything on disk.
+
+    When sandbox mode is active (``paths.get_sandbox_root() is not None``),
+    enforces resolved-path containment (including symlinks) on all resolved
+    writable targets and fails closed if required sandbox files/workspaces
+    are missing.
+    """
+    errors: list[str] = []
+    sandbox_root = paths.get_sandbox_root()
+
+    # Load and validate snapshot (read-only)
+    composer_id: Optional[str] = None
+    snapshot_has_transcript = False
+    snapshot_summary: Optional[content.ConversationContentSummary] = None
+    snapshot: Optional[dict[str, Any]] = None
+    try:
+        snapshot = read_snapshot_file(snapshot_path)
+        valid, validation_err = content.validate_snapshot(snapshot)
+        if not valid:
+            errors.append(f"Invalid snapshot: {validation_err}")
+        else:
+            _, blob_err = content.decode_agent_blobs(snapshot.get("agentBlobs"))
+            if blob_err is not None:
+                errors.append(f"Invalid agent blobs: {blob_err}")
+            composer_id = snapshot["composerId"]
+            snapshot_has_transcript = snapshot.get("transcript") is not None
+            snapshot_summary = content.summarize_snapshot_content(snapshot)
+    except (json.JSONDecodeError, OSError, gzip.BadGzipFile) as exc:
+        errors.append(f"Error reading snapshot: {exc}")
+
+    target_path = os.path.normpath(target_project_path)
+
+    # Resolve storage paths (read-only; never creates dirs or DBs)
+    cursor_user_dir: Optional[Path] = None
+    global_db_path: Optional[Path] = None
+    ws_storage_dir: Optional[Path] = None
+    ws_dir: Optional[Path] = None
+    projects_dir: Optional[Path] = None
+    transcript_dir: Optional[Path] = None
+    transcript_file: Optional[Path] = None
+
+    try:
+        cursor_user_dir = paths.get_cursor_user_dir()
+        global_db_path = paths.get_global_db_path()
+        ws_storage_dir = paths.get_workspace_storage_dir()
+        projects_dir = paths.get_cursor_projects_dir()
+
+        if target_workspace_dir is not None:
+            ws_dir = target_workspace_dir
+            paths.assert_path_in_sandbox(ws_dir, "workspace_dir")
+        else:
+            matches = paths.find_workspace_dirs_for_project(target_path)
+            ws_dir = matches[0] if matches else None
+
+        transcript_dir = paths.find_transcript_dir(target_path)
+        if transcript_dir is not None and composer_id:
+            transcript_file = transcript_dir / f"{composer_id}.txt"
+            paths.assert_path_in_sandbox(transcript_file, "transcript_file")
+
+        # Validate containment and required regular files when sandbox mode is active
+        if sandbox_root is not None:
+            paths.assert_path_in_sandbox(global_db_path.parent, "global_backup_dir")
+            paths.assert_path_in_sandbox(global_db_path, "global_db")
+            for suffix in ("-wal", "-shm"):
+                paths.assert_path_in_sandbox(
+                    global_db_path.parent / (global_db_path.name + suffix),
+                    f"global_db{suffix}",
+                )
+            if not global_db_path.exists() or not global_db_path.is_file():
+                errors.append(f"Sandbox global DB not found (or not a regular file): {global_db_path}")
+
+            if ws_dir is None:
+                errors.append(
+                    f"Sandbox workspace could not be resolved for '{target_path}' "
+                    f"(sandbox mode never creates a new workspace; specify --workspace <hash>)."
+                )
+            else:
+                paths.assert_path_in_sandbox(ws_dir, "workspace_dir")
+                ws_meta = ws_dir / "workspace.json"
+                ws_db = ws_dir / "state.vscdb"
+                paths.assert_path_in_sandbox(ws_meta, "workspace_metadata")
+                paths.assert_path_in_sandbox(ws_db, "workspace_db")
+                for suffix in ("-wal", "-shm"):
+                    paths.assert_path_in_sandbox(
+                        ws_dir / (ws_db.name + suffix),
+                        f"workspace_db{suffix}",
+                    )
+                if not ws_dir.exists() or not ws_dir.is_dir():
+                    errors.append(f"Sandbox workspace directory not found: {ws_dir}")
+                if not ws_meta.exists() or not ws_meta.is_file():
+                    errors.append(f"Sandbox workspace metadata not found (or not a regular file): {ws_meta}")
+                if not ws_db.exists() or not ws_db.is_file():
+                    errors.append(f"Sandbox workspace DB not found (or not a regular file): {ws_db}")
+    except paths.SandboxViolationError as exc:
+        errors.append(str(exc))
+
+    # Optional read-only conflict check if snapshot and global DB are readable
+    conflict_status: Optional[str] = None
+    conflict_reason: Optional[str] = None
+    if not errors and snapshot is not None and composer_id and global_db_path and global_db_path.exists():
+        source_path = snapshot.get("sourceProjectPath") or ""
+        target_remote_authority = _get_workspace_remote_authority(ws_dir)
+        composer_data = snapshot["composerData"]
+        bubble_entries = snapshot.get("bubbleEntries") or {}
+        if source_path and source_path != target_path:
+            composer_data = rewrite_paths(
+                composer_data, source_path, target_path,
+                target_remote_authority=target_remote_authority,
+            )
+            if bubble_entries:
+                bubble_entries = {
+                    bid: rewrite_paths(
+                        bdata, source_path, target_path,
+                        target_remote_authority=target_remote_authority,
+                    )
+                    for bid, bdata in bubble_entries.items()
+                }
+        incoming_header_ids = {
+            h.get("bubbleId")
+            for h in composer_data.get("fullConversationHeadersOnly", [])
+            if isinstance(h, dict) and h.get("bubbleId")
+        }
+        diag = _check_conflict_detailed(
+            global_db_path,
+            composer_id,
+            set(bubble_entries.keys()),
+            incoming_header_ids=incoming_header_ids,
+            incoming_bubbles=bubble_entries,
+            incoming_composer_data=composer_data,
+        )
+        conflict_status = diag.status
+        conflict_reason = diag.reason
+
+    def _res(p: Optional[Path]) -> Optional[str]:
+        return str(p.resolve(strict=False)) if p is not None else None
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "sandbox_root": _res(sandbox_root),
+        "replace_existing": replace_existing,
+        "snapshot_path": _res(snapshot_path),
+        "composer_id": composer_id,
+        "target_project_path": target_path,
+        "cursor_user_dir": _res(cursor_user_dir),
+        "global_db": _res(global_db_path),
+        "global_db_exists": bool(global_db_path and global_db_path.exists()),
+        "global_backup_dir": _res(global_db_path.parent) if global_db_path else None,
+        "workspace_storage_dir": _res(ws_storage_dir),
+        "workspace_dir": _res(ws_dir),
+        "workspace_dir_exists": bool(ws_dir and ws_dir.exists()),
+        "workspace_db": _res(ws_dir / "state.vscdb") if ws_dir else None,
+        "workspace_db_exists": bool(ws_dir and (ws_dir / "state.vscdb").exists()),
+        "workspace_metadata": _res(ws_dir / "workspace.json") if ws_dir else None,
+        "workspace_metadata_exists": bool(ws_dir and (ws_dir / "workspace.json").exists()),
+        "workspace_backup_dir": _res(ws_dir),
+        "projects_dir": _res(projects_dir),
+        "projects_dir_exists": bool(projects_dir and projects_dir.exists()),
+        "transcript_dir": _res(transcript_dir),
+        "transcript_file": _res(transcript_file),
+        "transcript_file_exists": bool(transcript_file and transcript_file.exists()),
+        "transcript_backup_dir": _res(transcript_dir),
+        "snapshot_has_transcript": snapshot_has_transcript,
+        "conflict_status": conflict_status,
+        "conflict_reason": conflict_reason,
+        "snapshot_bubbles": snapshot_summary.bubble_count if snapshot_summary else 0,
+        "snapshot_headers": snapshot_summary.header_count if snapshot_summary else 0,
+    }
+
+
+def format_preflight_report(report: dict[str, Any]) -> str:
+    """Format a ``preflight_import()`` dictionary as human-readable diagnostic output."""
+    lines = [
+        "Preflight (read-only — no files modified or created):",
+        f"  Mode:                {'sandbox' if report['sandbox_root'] else 'standard'}"
+        + (" + --replace-existing" if report["replace_existing"] else ""),
+        f"  Sandbox root:        {report['sandbox_root'] or '<none>'}",
+        f"  Snapshot:            {report['snapshot_path']}",
+        f"  Composer ID:         {report['composer_id'] or '<unknown>'}",
+        f"  Target project:      {report['target_project_path']}",
+        f"  Cursor User dir:     {report['cursor_user_dir'] or '<unresolved>'}",
+        f"  Global DB:           {report['global_db'] or '<unresolved>'} (exists={report['global_db_exists']})",
+        f"  Global backup dir:   {report['global_backup_dir'] or '<unresolved>'}",
+        f"  Workspace dir:       {report['workspace_dir'] or '<none — standard mode would create new workspace>'}",
+        f"  Workspace DB:        {report['workspace_db'] or '<none>'} (exists={report['workspace_db_exists']})",
+        f"  Workspace metadata:  {report['workspace_metadata'] or '<none>'} (exists={report['workspace_metadata_exists']})",
+        f"  Workspace backup dir:{' ' + report['workspace_backup_dir'] if report['workspace_backup_dir'] else ' <none>'}",
+        f"  Projects dir:        {report['projects_dir'] or '<unresolved>'} (exists={report['projects_dir_exists']})",
+        f"  Transcript dir:      {report['transcript_dir'] or '<none — transcript write skipped>'}",
+        f"  Transcript file:     {report['transcript_file'] or '<none>'} (exists={report['transcript_file_exists']})",
+        f"  Transcript backup:   {report['transcript_backup_dir'] or '<none>'}",
+    ]
+    if report["conflict_status"]:
+        lines.append(
+            f"  Conflict check:      {report['conflict_status']} ({report['conflict_reason']})"
+        )
+    if report["errors"]:
+        lines.append("  Status:              FAILED")
+        for err in report["errors"]:
+            lines.append(f"    - {err}")
+    else:
+        lines.append("  Status:              OK")
+    return "\n".join(lines)
+
+
 def import_snapshot(
     snapshot_path: Path,
     target_project_path: str,
     target_workspace_dir: Optional[Path] = None,
     skip_backup: bool = False,
+    replace_existing: bool = False,
 ) -> bool:
     """Import a conversation snapshot into Cursor's databases.
 
@@ -692,6 +1047,13 @@ def import_snapshot(
         target_workspace_dir: Optional workspace directory to import into.
             If not provided, uses find_or_create_workspace() to find/create one.
         skip_backup: If True, skip creating DB backups (caller handles it).
+        replace_existing: Explicit opt-in authoritative replacement mode.
+            When False (default), normal strict conflict detection applies and
+            diverged/ambiguous conversations are refused untouched.
+            When True, atomically replaces all per-conversation keys for this
+            composerId in a single transaction (preserving shared contentBlobs
+            and agentBlobs), updates sidebar metadata in-place, and backs up
+            any conflicting local transcript before replacing it.
 
     Returns True on success (or safe no-op skip), False on validation error,
     conflict refusal, write failure, or verification failure.
@@ -730,23 +1092,46 @@ def import_snapshot(
         print(f"  Skipping empty conversation {composer_id[:12]}... (no bubbles or headers)")
         return True  # Not an error, just nothing to import
 
+    # Determine destination workspace remote authority (None for local file:// workspaces)
+    existing_target_ws = target_workspace_dir
+    if existing_target_ws is None:
+        existing_matches = paths.find_workspace_dirs_for_project(target_path)
+        if existing_matches:
+            existing_target_ws = existing_matches[0]
+    if existing_target_ws is not None:
+        paths.assert_path_in_sandbox(existing_target_ws, "workspace_dir")
+        paths.assert_path_in_sandbox(existing_target_ws / "workspace.json", "workspace_metadata")
+    target_remote_authority = _get_workspace_remote_authority(existing_target_ws)
+
     # Rewrite paths cleanly before conflict payload comparison and DB writes
     if source_path and source_path != target_path:
         print(f"  Rewriting paths: {source_path} -> {target_path}")
-        composer_data = rewrite_paths(composer_data, source_path, target_path)
+        composer_data = rewrite_paths(
+            composer_data, source_path, target_path,
+            target_remote_authority=target_remote_authority,
+        )
         if bubble_entries:
             bubble_entries = {
-                bid: rewrite_paths(bdata, source_path, target_path)
+                bid: rewrite_paths(
+                    bdata, source_path, target_path,
+                    target_remote_authority=target_remote_authority,
+                )
                 for bid, bdata in bubble_entries.items()
             }
         if checkpoints:
             checkpoints = {
-                cp_id: rewrite_paths(cp_data, source_path, target_path)
+                cp_id: rewrite_paths(
+                    cp_data, source_path, target_path,
+                    target_remote_authority=target_remote_authority,
+                )
                 for cp_id, cp_data in checkpoints.items()
             }
         if message_contexts:
             message_contexts = {
-                mk: rewrite_paths(ctx, source_path, target_path)
+                mk: rewrite_paths(
+                    ctx, source_path, target_path,
+                    target_remote_authority=target_remote_authority,
+                )
                 for mk, ctx in message_contexts.items()
             }
 
@@ -768,53 +1153,155 @@ def import_snapshot(
     snap_count = snap_summary.primary_count
     snap_metric = snap_summary.primary_metric
 
-    if conflict == "local_ahead":
-        with db.CursorDB(global_db_path) as cdb:
-            local_summary = content.summarize_local_content(cdb, composer_id)
-        print(
-            f"  Skipped: \"{chat_name}\" — local has {local_summary.primary_count} "
-            f"{local_summary.primary_metric}, snapshot has {snap_count} {snap_metric} "
-            f"(local is newer, nothing to import)"
-        )
-        return True
+    if not replace_existing:
+        if conflict == "local_ahead":
+            with db.CursorDB(global_db_path) as cdb:
+                local_summary = content.summarize_local_content(cdb, composer_id)
+            print(
+                f"  Skipped: \"{chat_name}\" — local has {local_summary.primary_count} "
+                f"{local_summary.primary_metric}, snapshot has {snap_count} {snap_metric} "
+                f"(local is newer, nothing to import)"
+            )
+            return True
 
-    if conflict == "identical":
-        print(f"  Skipped: \"{chat_name}\" — already up to date ({snap_count} {snap_metric})")
-        return True
+        if conflict == "identical":
+            print(f"  Skipped: \"{chat_name}\" — already up to date ({snap_count} {snap_metric})")
+            return True
 
-    if conflict == "diverged":
-        print(
-            f"  Refused (diverged): \"{chat_name}\" — local and {source_label} have "
-            f"divergent content or conflicting payloads for composer {composer_id[:12]}...",
-            file=sys.stderr,
-        )
-        print(format_conflict_diagnostics(conflict_diag), file=sys.stderr)
-        print(
-            "  Local conversation was left untouched because partial ID remapping is unsafe.",
-            file=sys.stderr,
-        )
-        return False
+        if conflict == "diverged":
+            print(
+                f"  Refused (diverged): \"{chat_name}\" — local and {source_label} have "
+                f"divergent content or conflicting payloads for composer {composer_id[:12]}...",
+                file=sys.stderr,
+            )
+            print(format_conflict_diagnostics(conflict_diag), file=sys.stderr)
+            print(
+                "  Local conversation was left untouched because partial ID remapping is unsafe.",
+                file=sys.stderr,
+            )
+            return False
 
-    if conflict == "ambiguous":
-        print(
-            f"  Refused (ambiguous): \"{chat_name}\" — cannot safely compare local and "
-            f"incoming content for composer {composer_id[:12]}...; local data preserved.",
-            file=sys.stderr,
-        )
-        print(format_conflict_diagnostics(conflict_diag), file=sys.stderr)
-        return False
+        if conflict == "ambiguous":
+            print(
+                f"  Refused (ambiguous): \"{chat_name}\" — cannot safely compare local and "
+                f"incoming content for composer {composer_id[:12]}...; local data preserved.",
+                file=sys.stderr,
+            )
+            print(format_conflict_diagnostics(conflict_diag), file=sys.stderr)
+            return False
 
-    if conflict == "new":
-        print(f"  New chat: \"{chat_name}\" ({snap_count} {snap_metric} from {source_label})")
+        if conflict == "new":
+            print(f"  New chat: \"{chat_name}\" ({snap_count} {snap_metric} from {source_label})")
 
-    if conflict == "incoming_newer":
-        with db.CursorDB(global_db_path) as cdb:
-            local_summary = content.summarize_local_content(cdb, composer_id)
+        if conflict == "incoming_newer":
+            with db.CursorDB(global_db_path) as cdb:
+                local_summary = content.summarize_local_content(cdb, composer_id)
+            print(
+                f"  Updating: \"{chat_name}\" — local has {local_summary.primary_count} "
+                f"{local_summary.primary_metric}, snapshot has {snap_count} {snap_metric} "
+                f"from {source_label}"
+            )
+    else:
         print(
-            f"  Updating: \"{chat_name}\" — local has {local_summary.primary_count} "
-            f"{local_summary.primary_metric}, snapshot has {snap_count} {snap_metric} "
-            f"from {source_label}"
+            f"  Replacing (--replace-existing): \"{chat_name}\" "
+            f"(prior status: {conflict}; {snap_count} {snap_metric} from {source_label})"
         )
+        if conflict in ("diverged", "ambiguous"):
+            print(format_conflict_diagnostics(conflict_diag), file=sys.stderr)
+
+    # Resolve target workspace before writing so composerData.workspaceIdentifier
+    # (when present on Cursor 3.32+/Grok Build) matches the destination workspace hash + URI.
+    sandbox_root = paths.get_sandbox_root()
+    if sandbox_root is not None:
+        paths.assert_path_in_sandbox(global_db_path.parent, "global_backup_dir")
+        paths.assert_path_in_sandbox(global_db_path, "global_db")
+        for suffix in ("-wal", "-shm"):
+            paths.assert_path_in_sandbox(
+                global_db_path.parent / (global_db_path.name + suffix),
+                f"global_db{suffix}",
+            )
+        if not global_db_path.exists() or not global_db_path.is_file():
+            print(
+                f"  ERROR: Sandbox global DB not found (or not a regular file) at '{global_db_path}'. "
+                f"Refusing to create an empty database in sandbox mode.",
+                file=sys.stderr,
+            )
+            return False
+
+        if target_workspace_dir is not None:
+            ws_dir = target_workspace_dir
+        else:
+            existing_ws = paths.find_workspace_dirs_for_project(target_path)
+            if not existing_ws:
+                print(
+                    f"  ERROR: No existing sandbox workspace matches '{target_path}'. "
+                    f"Sandbox mode never creates a new workspace; specify --workspace <hash>.",
+                    file=sys.stderr,
+                )
+                return False
+            ws_dir = existing_ws[0]
+
+        paths.assert_path_in_sandbox(ws_dir, "workspace_dir")
+        ws_meta = ws_dir / "workspace.json"
+        ws_db = ws_dir / "state.vscdb"
+        paths.assert_path_in_sandbox(ws_meta, "workspace_metadata")
+        paths.assert_path_in_sandbox(ws_db, "workspace_db")
+        for suffix in ("-wal", "-shm"):
+            paths.assert_path_in_sandbox(
+                ws_dir / (ws_db.name + suffix),
+                f"workspace_db{suffix}",
+            )
+        if not ws_dir.exists() or not ws_dir.is_dir():
+            print(
+                f"  ERROR: Sandbox workspace directory not found at '{ws_dir}'.",
+                file=sys.stderr,
+            )
+            return False
+        if not ws_meta.exists() or not ws_meta.is_file():
+            print(
+                f"  ERROR: Sandbox workspace metadata not found (or not a regular file) at '{ws_meta}'.",
+                file=sys.stderr,
+            )
+            return False
+        if not ws_db.exists() or not ws_db.is_file():
+            print(
+                f"  ERROR: Sandbox workspace DB not found (or not a regular file) at '{ws_db}'.",
+                file=sys.stderr,
+            )
+            return False
+        # Pre-check transcript path containment if a transcript dir exists in sandbox
+        sandbox_t_dir = paths.find_transcript_dir(target_path)
+        if sandbox_t_dir is not None:
+            paths.assert_path_in_sandbox(sandbox_t_dir, "transcript_dir")
+            paths.assert_path_in_sandbox(sandbox_t_dir / f"{composer_id}.txt", "transcript_file")
+    elif target_workspace_dir is not None:
+        ws_dir = target_workspace_dir
+    else:
+        ws_dir = find_or_create_workspace(target_path)
+
+    if isinstance(composer_data.get("workspaceIdentifier"), dict):
+        composer_data = dict(composer_data)
+        composer_data["workspaceIdentifier"] = _build_workspace_identifier(ws_dir)
+
+    # Warn if referenced subagent conversations are missing from the target global DB
+    referenced_subagents: list[str] = []
+    for sub_key in ("subagentComposerIds", "subComposerIds"):
+        sub_list = composer_data.get(sub_key)
+        if isinstance(sub_list, list):
+            for sid in sub_list:
+                if isinstance(sid, str) and sid and sid not in referenced_subagents:
+                    referenced_subagents.append(sid)
+    if referenced_subagents and global_db_path.exists():
+        with db.CursorDB(global_db_path) as check_cdb:
+            missing_subagents = [
+                sid for sid in referenced_subagents
+                if check_cdb.get_json(f"composerData:{sid}") is None
+            ]
+        if missing_subagents:
+            print(
+                f"  Note: {len(missing_subagents)} referenced subagent conversation(s) "
+                f"are not present in the target global DB (example: {missing_subagents[0][:16]}...)."
+            )
 
     # ── Prepare complete global DB write plan before touching disk ──
     write_items: list[tuple[str, Any]] = [
@@ -846,7 +1333,10 @@ def import_snapshot(
     # ── Step 2: Write all conversation data in a single transaction ─
     global_cdb = db.CursorDB(global_db_path)
     try:
-        global_cdb.write_batch(write_items, table="cursorDiskKV")
+        if replace_existing:
+            global_cdb.replace_composer_records(composer_id, write_items, table="cursorDiskKV")
+        else:
+            global_cdb.write_batch(write_items, table="cursorDiskKV")
     except Exception as exc:
         print(f"  ERROR: Failed writing to global DB (transaction rolled back): {exc}", file=sys.stderr)
         return False
@@ -856,17 +1346,15 @@ def import_snapshot(
     # ── Step 3: Register conversation in workspace DB ───────────────
     ws_backup_path: Optional[Path] = None
     try:
-        if target_workspace_dir is not None:
-            ws_dir = target_workspace_dir
-        else:
-            ws_dir = find_or_create_workspace(target_path)
         ws_db_path = ws_dir / "state.vscdb"
 
         if not skip_backup and ws_db_path.exists():
             ws_backup_path = db.backup_db(ws_db_path)
             print(f"  Backed up workspace DB to {ws_backup_path.name}")
 
-        if not _register_in_workspace(composer_id, composer_data, ws_dir):
+        if not _register_in_workspace(
+            composer_id, composer_data, ws_dir, replace_existing=replace_existing
+        ):
             raise RuntimeError("Workspace registration returned False")
     except Exception as exc:
         print(
@@ -893,40 +1381,63 @@ def import_snapshot(
             print("  WARNING: composerData not found in global DB after write!", file=sys.stderr)
             return False
 
-        if bubble_entries:
-            written_bubble_keys = verify_cdb.list_keys(f"bubbleId:{composer_id}:")
-            if len(written_bubble_keys) < len(bubble_entries):
+        written_bubble_keys = verify_cdb.list_keys(f"bubbleId:{composer_id}:")
+        if replace_existing:
+            if len(written_bubble_keys) != len(bubble_entries):
                 print(
-                    f"  WARNING: Expected at least {len(bubble_entries)} bubble entries, "
+                    f"  WARNING: Expected exactly {len(bubble_entries)} bubble entries after replace, "
                     f"found {len(written_bubble_keys)}!",
                     file=sys.stderr,
                 )
                 return False
+        elif bubble_entries and len(written_bubble_keys) < len(bubble_entries):
+            print(
+                f"  WARNING: Expected at least {len(bubble_entries)} bubble entries, "
+                f"found {len(written_bubble_keys)}!",
+                file=sys.stderr,
+            )
+            return False
+
+        if bubble_entries:
             sample_key = next(iter(bubble_entries))
             sample = verify_cdb.get_json(f"bubbleId:{composer_id}:{sample_key}")
             if sample is None:
                 print("  WARNING: bubble entries not found in global DB after write!", file=sys.stderr)
                 return False
 
-        if checkpoints:
-            written_cp_keys = verify_cdb.list_keys(f"checkpointId:{composer_id}:")
-            if len(written_cp_keys) < len(checkpoints):
+        written_cp_keys = verify_cdb.list_keys(f"checkpointId:{composer_id}:")
+        if replace_existing:
+            if len(written_cp_keys) != len(checkpoints):
                 print(
-                    f"  WARNING: Expected at least {len(checkpoints)} checkpoints, "
+                    f"  WARNING: Expected exactly {len(checkpoints)} checkpoints after replace, "
                     f"found {len(written_cp_keys)}!",
                     file=sys.stderr,
                 )
                 return False
+        elif checkpoints and len(written_cp_keys) < len(checkpoints):
+            print(
+                f"  WARNING: Expected at least {len(checkpoints)} checkpoints, "
+                f"found {len(written_cp_keys)}!",
+                file=sys.stderr,
+            )
+            return False
 
-        if message_contexts:
-            written_ctx_keys = verify_cdb.list_keys(f"messageRequestContext:{composer_id}:")
-            if len(written_ctx_keys) < len(message_contexts):
+        written_ctx_keys = verify_cdb.list_keys(f"messageRequestContext:{composer_id}:")
+        if replace_existing:
+            if len(written_ctx_keys) != len(message_contexts):
                 print(
-                    f"  WARNING: Expected at least {len(message_contexts)} message contexts, "
+                    f"  WARNING: Expected exactly {len(message_contexts)} message contexts after replace, "
                     f"found {len(written_ctx_keys)}!",
                     file=sys.stderr,
                 )
                 return False
+        elif message_contexts and len(written_ctx_keys) < len(message_contexts):
+            print(
+                f"  WARNING: Expected at least {len(message_contexts)} message contexts, "
+                f"found {len(written_ctx_keys)}!",
+                file=sys.stderr,
+            )
+            return False
 
         if content_blobs:
             sample_hash = next(iter(content_blobs))
@@ -952,7 +1463,7 @@ def import_snapshot(
 
     # ── Step 5: Restore transcript if present and target dir exists ─
     transcript_ok, transcript_status = _restore_transcript(
-        composer_id, transcript, target_path
+        composer_id, transcript, target_path, replace_existing=replace_existing
     )
     if not transcript_ok:
         print(
@@ -973,10 +1484,14 @@ def import_snapshot(
         )
     elif transcript_status.startswith("restored:"):
         print(f"  Restored transcript: {transcript_status[len('restored:'):]}")
+    elif transcript_status.startswith("replaced:"):
+        print(f"  Replaced transcript ({transcript_status})")
 
     final_name = composer_data.get("name") or chat_name
     detail = f"{final_summary.bubble_count} bubbles, {final_summary.header_count} headers"
-    if conflict == "new":
+    if replace_existing:
+        print(f"  Replaced: \"{final_name}\" ({detail})")
+    elif conflict == "new":
         print(f"  Imported: \"{final_name}\" ({detail})")
     elif conflict == "incoming_newer":
         print(f"  Updated: \"{final_name}\" → {detail}")
@@ -1209,6 +1724,7 @@ def import_from_snapshot_dir(
     target_project_path: str,
     force: bool = False,
     target_workspace_dir: Optional[Path] = None,
+    replace_existing: bool = False,
 ) -> tuple[int, int]:
     """Import all snapshots from a specific snapshot directory.
 
@@ -1217,9 +1733,15 @@ def import_from_snapshot_dir(
         target_project_path: The project path on this machine.
         force: Suppress Cursor-running warning.
         target_workspace_dir: Optional workspace directory to import into.
+        replace_existing: Explicit opt-in authoritative replacement mode.
 
     Returns (success_count, failure_count).
     """
+    if paths.get_sandbox_root() is not None:
+        raise paths.SandboxViolationError(
+            "Sandboxed batch import (--all / import_from_snapshot_dir / import_all_snapshots) "
+            "is not yet supported. Use --file / import_snapshot() with --sandbox-root."
+        )
     if not force and is_cursor_running():
         print(
             "WARNING: Cursor is running. Close Cursor FIRST (Cmd+Q / quit),\n"
@@ -1255,7 +1777,13 @@ def import_from_snapshot_dir(
 
     for sf in snapshot_files:
         print(f"Importing {sf.name}...")
-        if import_snapshot(sf, target_project_path, ws_dir, skip_backup=True):
+        if import_snapshot(
+            sf,
+            target_project_path,
+            ws_dir,
+            skip_backup=True,
+            replace_existing=replace_existing,
+        ):
             success += 1
             print(f"  OK")
         else:
@@ -1270,6 +1798,7 @@ def import_all_snapshots(
     snapshots_dir: Optional[Path] = None,
     force: bool = False,
     target_workspace_dir: Optional[Path] = None,
+    replace_existing: bool = False,
 ) -> tuple[int, int]:
     """Import all snapshots for a project.
 
@@ -1278,9 +1807,15 @@ def import_all_snapshots(
         snapshots_dir: Directory containing snapshot subdirectories.
         force: Suppress Cursor-running warning.
         target_workspace_dir: Optional workspace directory to import into.
+        replace_existing: Explicit opt-in authoritative replacement mode.
 
     Returns (success_count, failure_count).
     """
+    if paths.get_sandbox_root() is not None:
+        raise paths.SandboxViolationError(
+            "Sandboxed batch import (--all / import_from_snapshot_dir / import_all_snapshots) "
+            "is not yet supported. Use --file / import_snapshot() with --sandbox-root."
+        )
     if not force and is_cursor_running():
         print(
             "WARNING: Cursor is running. Close Cursor FIRST (Cmd+Q / quit),\n"
@@ -1314,6 +1849,7 @@ def import_all_snapshots(
     return import_from_snapshot_dir(
         project_snapshots, target_project_path, force=force,
         target_workspace_dir=target_workspace_dir,
+        replace_existing=replace_existing,
     )
 
 
@@ -1393,11 +1929,14 @@ def _register_in_global_headers(
     composer_id: str,
     composer_data: dict,
     ws_dir: Path,
+    replace_existing: bool = False,
 ) -> None:
     """Register a conversation in the global composer.composerHeaders index.
 
     This is the Cursor 3.0+ central index that maps chats to workspaces.
     Safe to call on any Cursor version — creates the index if absent.
+    When ``replace_existing=True``, refreshes an existing entry in-place
+    with updated metadata and destination ``workspaceIdentifier``.
     """
     global_db_path = paths.get_global_db_path()
     global_cdb = db.CursorDB(global_db_path)
@@ -1407,12 +1946,22 @@ def _register_in_global_headers(
             headers = {"allComposers": []}
 
         all_composers = headers.get("allComposers", [])
-        existing_ids = {c.get("composerId") for c in all_composers}
+        existing_idx = next(
+            (i for i, c in enumerate(all_composers) if c.get("composerId") == composer_id),
+            None,
+        )
 
-        if composer_id not in existing_ids:
+        if existing_idx is None:
             entry = _build_composer_header_entry(composer_id, composer_data)
             entry["workspaceIdentifier"] = _build_workspace_identifier(ws_dir)
             all_composers.append(entry)
+            headers["allComposers"] = all_composers
+            global_cdb.write_json("composer.composerHeaders", headers, table="ItemTable")
+            paths.invalidate_headers_cache()
+        elif replace_existing:
+            entry = _build_composer_header_entry(composer_id, composer_data)
+            entry["workspaceIdentifier"] = _build_workspace_identifier(ws_dir)
+            all_composers[existing_idx] = entry
             headers["allComposers"] = all_composers
             global_cdb.write_json("composer.composerHeaders", headers, table="ItemTable")
             paths.invalidate_headers_cache()
@@ -1424,6 +1973,7 @@ def _register_in_workspace(
     composer_id: str,
     composer_data: dict,
     ws_dir: Path,
+    replace_existing: bool = False,
 ) -> bool:
     """Register a conversation in a workspace's sidebar.
 
@@ -1432,7 +1982,8 @@ def _register_in_workspace(
 
     For Cursor 3.0+, writes to the global composer.composerHeaders
     index (the authoritative source) and the workspace's
-    selectedComposerIds.
+    selectedComposerIds. When ``replace_existing=True``, refreshes
+    existing header entries in-place.
     """
     ws_db_path = ws_dir / "state.vscdb"
     ws_cdb = db.CursorDB(ws_db_path)
@@ -1444,13 +1995,20 @@ def _register_in_workspace(
         is_migrated = "allComposers" not in existing
 
         if not is_migrated:
-            # Cursor 2.x: write to allComposers
+            # Cursor 2.x: write or replace in allComposers
             all_composers = existing.get("allComposers", [])
-            existing_ids = {c.get("composerId") for c in all_composers}
+            existing_idx = next(
+                (i for i, c in enumerate(all_composers) if c.get("composerId") == composer_id),
+                None,
+            )
 
-            if composer_id not in existing_ids:
+            if existing_idx is None:
                 entry = _build_composer_header_entry(composer_id, composer_data)
                 all_composers.append(entry)
+                existing["allComposers"] = all_composers
+            elif replace_existing:
+                entry = _build_composer_header_entry(composer_id, composer_data)
+                all_composers[existing_idx] = entry
                 existing["allComposers"] = all_composers
 
         # Both schemas: add to selectedComposerIds
@@ -1471,7 +2029,9 @@ def _register_in_workspace(
 
         # Cursor 3.0+: register in the global headers index
         if is_migrated:
-            _register_in_global_headers(composer_id, composer_data, ws_dir)
+            _register_in_global_headers(
+                composer_id, composer_data, ws_dir, replace_existing=replace_existing
+            )
 
         return True
     finally:

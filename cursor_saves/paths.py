@@ -6,8 +6,149 @@ import platform
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
+
+
+class SandboxViolationError(RuntimeError):
+    """Raised when an operation attempts to access or modify a path outside the active sandbox root."""
+
+
+_sandbox_root: Optional[Path] = None
+
+
+def get_sandbox_root() -> Optional[Path]:
+    """Return the active resolved sandbox root directory, or None if not in sandbox mode."""
+    return _sandbox_root
+
+
+def set_sandbox_root(root: Optional[Path]) -> Optional[Path]:
+    """Set or clear the process-wide opt-in sandbox root directory.
+
+    When set, all Cursor storage and transcript path resolvers redirect strictly
+    inside ``root`` with zero fallback to ``Path.home()``.
+    """
+    global _sandbox_root
+    if root is None:
+        _sandbox_root = None
+        invalidate_headers_cache()
+        return None
+
+    candidate = Path(root).expanduser()
+    if not candidate.exists() or not candidate.is_dir():
+        raise SandboxViolationError(
+            f"Sandbox root directory does not exist or is not a directory: {candidate}"
+        )
+    resolved = candidate.resolve(strict=True)
+    _sandbox_root = resolved
+    invalidate_headers_cache()
+    return resolved
+
+
+@contextmanager
+def sandbox_context(root: Optional[Path]) -> Iterator[Optional[Path]]:
+    """Temporarily activate an opt-in sandbox root and restore prior state on exit."""
+    previous = _sandbox_root
+    try:
+        yield set_sandbox_root(root)
+    finally:
+        set_sandbox_root(previous)
+
+
+def assert_path_in_sandbox(
+    path: Path,
+    label: str = "path",
+    sandbox_root: Optional[Path] = None,
+) -> Path:
+    """Verify that ``path`` (after resolving all symlinks) is strictly inside the sandbox root.
+
+    When sandbox mode is inactive (``sandbox_root is None`` and no active global
+    sandbox root), this is a no-op and returns ``Path(path)`` unchanged.
+
+    In addition to checking resolved containment, rejects any existing symlink
+    component strictly beneath ``sandbox_root`` (covering both parent directories
+    such as ``User/`` or ``.cursor/`` and sensitive target files such as
+    ``state.vscdb``, ``-wal``/``-shm`` sidecars, ``workspace.json``, backups,
+    and transcripts).
+
+    Security note (TOCTOU): containment checks are path-based and performed
+    immediately before filesystem/SQLite operations rather than via ``dir_fd`` /
+    ``O_NOFOLLOW`` descriptors. A concurrent local process with write access to
+    the sandbox directory could race between check and use; therefore sandboxes
+    should be private disposable directories with restrictive permissions
+    (e.g., ``mktemp -d`` / mode ``0700``).
+
+    Raises ``SandboxViolationError`` if the resolved path escapes the sandbox root
+    or traverses a symlink inside the sandbox.
+    """
+    root = sandbox_root if sandbox_root is not None else _sandbox_root
+    p = Path(path)
+    if root is None:
+        return p
+
+    root_resolved = Path(root).resolve(strict=True)
+    # Resolve all symlinks on existing components and normalize .. segments
+    target_resolved = p.resolve(strict=False)
+
+    try:
+        inside = target_resolved.is_relative_to(root_resolved)
+    except AttributeError:
+        try:
+            target_resolved.relative_to(root_resolved)
+            inside = True
+        except ValueError:
+            inside = False
+
+    if not inside:
+        raise SandboxViolationError(
+            f"Refusing operation: resolved {label} '{target_resolved}' "
+            f"(from '{p}') is outside sandbox root '{root_resolved}'"
+        )
+
+    # Also verify realpath explicitly in case of broken/dangling symlink targets
+    if p.is_symlink():
+        real = Path(os.path.realpath(str(p)))
+        try:
+            real_inside = real.is_relative_to(root_resolved)
+        except AttributeError:
+            try:
+                real.relative_to(root_resolved)
+                real_inside = True
+            except ValueError:
+                real_inside = False
+        if not real_inside:
+            raise SandboxViolationError(
+                f"Refusing operation: symlink {label} '{p}' resolves to '{real}', "
+                f"outside sandbox root '{root_resolved}'"
+            )
+        raise SandboxViolationError(
+            f"Refusing operation: {label} '{p}' is a symlink inside sandbox root '{root_resolved}'"
+        )
+
+    # Walk each component strictly beneath root_resolved to reject symlinked
+    # parent directories inside the sandbox (while allowing OS-level symlinks
+    # above root_resolved such as /tmp -> /private/tmp on macOS).
+    raw_abs = Path(os.path.abspath(str(p)))
+    rel_parts: Optional[tuple[str, ...]] = None
+    for base_candidate in (root_resolved, Path(os.path.abspath(str(root)))):
+        try:
+            rel_parts = raw_abs.relative_to(base_candidate).parts
+            break
+        except ValueError:
+            continue
+
+    if rel_parts:
+        cur = root_resolved
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise SandboxViolationError(
+                    f"Refusing operation: symlink component '{cur}' in {label} "
+                    f"inside sandbox root '{root_resolved}'"
+                )
+
+    return target_resolved
 
 
 def get_cursor_user_dir() -> Path:
@@ -15,7 +156,20 @@ def get_cursor_user_dir() -> Path:
 
     macOS:  ~/Library/Application Support/Cursor/User
     Linux:  ~/.config/Cursor/User
+
+    When an explicit sandbox root is active, resolves strictly to
+    ``<sandbox_root>/User`` and never falls back to ``Path.home()``.
     """
+    if _sandbox_root is not None:
+        base = _sandbox_root / "User"
+        assert_path_in_sandbox(base, "cursor_user_dir")
+        if not base.exists() or not base.is_dir():
+            raise SandboxViolationError(
+                f"Sandbox User directory not found at '{base}'. "
+                f"Expected '<sandbox_root>/User/globalStorage' and '<sandbox_root>/User/workspaceStorage'."
+            )
+        return base
+
     system = platform.system()
     if system == "Darwin":
         base = Path.home() / "Library" / "Application Support" / "Cursor" / "User"
@@ -49,16 +203,32 @@ def get_cursor_user_dir() -> Path:
 
 def get_global_db_path() -> Path:
     """Return the path to Cursor's global state.vscdb."""
-    return get_cursor_user_dir() / "globalStorage" / "state.vscdb"
+    p = get_cursor_user_dir() / "globalStorage" / "state.vscdb"
+    if _sandbox_root is not None:
+        assert_path_in_sandbox(p.parent, "global_storage_dir")
+        assert_path_in_sandbox(p, "global_db")
+    return p
 
 
 def get_workspace_storage_dir() -> Path:
     """Return the path to Cursor's workspace storage directory."""
-    return get_cursor_user_dir() / "workspaceStorage"
+    p = get_cursor_user_dir() / "workspaceStorage"
+    if _sandbox_root is not None:
+        assert_path_in_sandbox(p, "workspace_storage_dir")
+    return p
 
 
 def get_cursor_projects_dir() -> Path:
-    """Return the path to ~/.cursor/projects/ (agent transcripts, etc.)."""
+    """Return the path to ~/.cursor/projects/ (agent transcripts, etc.).
+
+    When an explicit sandbox root is active, resolves strictly to
+    ``<sandbox_root>/.cursor/projects`` and never falls back to ``Path.home()``.
+    """
+    if _sandbox_root is not None:
+        p = _sandbox_root / ".cursor" / "projects"
+        assert_path_in_sandbox(p.parent, "sandbox_dot_cursor_dir")
+        assert_path_in_sandbox(p, "projects_dir")
+        return p
     return Path.home() / ".cursor" / "projects"
 
 
@@ -129,6 +299,9 @@ def find_workspace_dirs_for_project(project_path: str) -> list[Path]:
                 continue
 
             if os.path.normpath(folder_path) == target:
+                if _sandbox_root is not None:
+                    assert_path_in_sandbox(ws_dir, "workspace_dir")
+                    assert_path_in_sandbox(ws_dir / "state.vscdb", "workspace_db")
                 matches.append(ws_dir)
         except (json.JSONDecodeError, OSError):
             continue
@@ -146,6 +319,9 @@ def find_transcript_dir(project_path: str) -> Optional[Path]:
 
     sanitized = sanitize_project_path(project_path)
     transcript_dir = projects_dir / sanitized / "agent-transcripts"
+    if _sandbox_root is not None:
+        assert_path_in_sandbox(projects_dir / sanitized, "project_transcript_root")
+        assert_path_in_sandbox(transcript_dir, "transcript_dir")
     if transcript_dir.exists():
         return transcript_dir
 
@@ -414,6 +590,35 @@ def resolve_workspace(selector: str) -> Optional[dict]:
     # Try as path substring
     for ws in workspaces:
         if selector in ws["path"]:
+            return ws
+
+    return None
+
+
+def resolve_workspace_in_storage(selector: str) -> Optional[dict]:
+    """Resolve a workspace selector against ALL workspaces in workspaceStorage/.
+
+    Unlike ``resolve_workspace()``, this includes workspaces with zero existing
+    conversations so explicit ``--workspace <hash>`` works cleanly in sandboxes
+    or fresh workspaces. Matches exact hash, 8-char hash prefix, or exact path.
+    Enforces sandbox containment when sandbox mode is active.
+    """
+    workspaces = list_all_workspaces()
+
+    for ws in workspaces:
+        name = ws["workspace_dir"].name
+        if name == selector or (len(selector) == 8 and name.startswith(selector)):
+            if _sandbox_root is not None:
+                assert_path_in_sandbox(ws["workspace_dir"], "workspace_dir")
+                assert_path_in_sandbox(ws["workspace_dir"] / "state.vscdb", "workspace_db")
+            return ws
+
+    norm_selector = os.path.normpath(selector)
+    for ws in workspaces:
+        if os.path.normpath(ws["path"]) == norm_selector:
+            if _sandbox_root is not None:
+                assert_path_in_sandbox(ws["workspace_dir"], "workspace_dir")
+                assert_path_in_sandbox(ws["workspace_dir"] / "state.vscdb", "workspace_db")
             return ws
 
     return None

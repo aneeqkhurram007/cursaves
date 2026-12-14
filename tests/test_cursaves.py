@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from cursor_saves import content, db, diagnostics, export, importer, paths
+from cursor_saves import cli, content, db, diagnostics, export, importer, paths
 
 
 def _create_empty_vscdb(db_path: Path) -> None:
@@ -663,24 +665,57 @@ class TestRoundTripsAndTranscriptAndPathRewriting(unittest.TestCase):
 
     def test_21_path_rewriting_windows_wsl_macos_and_boundaries(self):
         """Explicit source->target mapping across Windows, WSL, macOS without substring corruption."""
-        # WSL -> macOS
+        # WSL -> local macOS (vscode-remote:// becomes valid local file:// URI, never invalid hybrid)
         data_wsl = {
             "exact": "/home/ubuntu/Projects/app",
             "sub": "/home/ubuntu/Projects/app/src/main.py",
             "uri": "file:///home/ubuntu/Projects/app/src/main.py",
             "remote": "vscode-remote://wsl%2Bubuntu/home/ubuntu/Projects/app/src/main.py",
+            "remote_uri_dict": {
+                "$mid": 1,
+                "scheme": "vscode-remote",
+                "authority": "wsl+ubuntu",
+                "path": "/home/ubuntu/Projects/app/src/main.py",
+                "fsPath": "/home/ubuntu/Projects/app/src/main.py",
+                "external": "vscode-remote://wsl%2Bubuntu/home/ubuntu/Projects/app/src/main.py",
+            },
+            "unrelated_remote_dict": {
+                "scheme": "vscode-remote",
+                "authority": "wsl+ubuntu",
+                "path": "/home/ubuntu/other-repo/a.py",
+                "external": "vscode-remote://wsl%2Bubuntu/home/ubuntu/other-repo/a.py",
+            },
             "sibling": "/home/ubuntu/Projects/app-v2/src/main.py",
             "prose": "See /home/ubuntu/Projects/app for notes",
+            "embedded_json": '{"target_file":"/home/ubuntu/Projects/app/src/main.py"}',
             "conversationState": "~should-never-touch-/home/ubuntu/Projects/app",
         }
         out_mac = importer.rewrite_paths(data_wsl, "/home/ubuntu/Projects/app", "/Users/aneeq/Projects/app")
         self.assertEqual(out_mac["exact"], "/Users/aneeq/Projects/app")
         self.assertEqual(out_mac["sub"], "/Users/aneeq/Projects/app/src/main.py")
         self.assertEqual(out_mac["uri"], "file:///Users/aneeq/Projects/app/src/main.py")
-        self.assertEqual(out_mac["remote"], "vscode-remote://wsl%2Bubuntu/Users/aneeq/Projects/app/src/main.py")
+        self.assertEqual(out_mac["remote"], "file:///Users/aneeq/Projects/app/src/main.py")
+        self.assertEqual(out_mac["remote_uri_dict"]["scheme"], "file")
+        self.assertNotIn("authority", out_mac["remote_uri_dict"])
+        self.assertEqual(out_mac["remote_uri_dict"]["path"], "/Users/aneeq/Projects/app/src/main.py")
+        self.assertEqual(out_mac["remote_uri_dict"]["external"], "file:///Users/aneeq/Projects/app/src/main.py")
+        self.assertEqual(out_mac["unrelated_remote_dict"]["scheme"], "vscode-remote")
+        self.assertEqual(out_mac["unrelated_remote_dict"]["authority"], "wsl+ubuntu")
         self.assertEqual(out_mac["sibling"], "/home/ubuntu/Projects/app-v2/src/main.py")
         self.assertEqual(out_mac["prose"], "See /home/ubuntu/Projects/app for notes")
+        self.assertEqual(out_mac["embedded_json"], '{"target_file":"/home/ubuntu/Projects/app/src/main.py"}')
         self.assertEqual(out_mac["conversationState"], "~should-never-touch-/home/ubuntu/Projects/app")
+
+        # Explicit remote target authority preserves vscode-remote:// with target authority
+        out_ssh = importer.rewrite_paths(
+            data_wsl,
+            "/home/ubuntu/Projects/app",
+            "/srv/work/app",
+            target_remote_authority="ssh-remote%2Bprod",
+        )
+        self.assertEqual(out_ssh["remote"], "vscode-remote://ssh-remote%2Bprod/srv/work/app/src/main.py")
+        self.assertEqual(out_ssh["remote_uri_dict"]["scheme"], "vscode-remote")
+        self.assertEqual(out_ssh["remote_uri_dict"]["authority"], "ssh-remote+prod")
 
         # Windows -> macOS
         data_win = {
@@ -1245,6 +1280,852 @@ class TestBubblePayloadDiagnostics(unittest.TestCase):
                 "SECRET_V1",
             ):
                 self.assertNotIn(secret, formatted)
+
+
+class TestAuthoritativeReplace(unittest.TestCase):
+    """Tests for opt-in --replace-existing authoritative replacement workflow."""
+
+    def test_replace_existing_removes_stale_records_preserves_shared_blobs_and_updates_sidebar(self):
+        cid = "12121212-1212-1212-1212-121212121212"
+        other_cid = "34343434-3434-3434-3434-343434343434"
+        shared_blob_hex = "ee" * 32
+        new_blob_hex = "ff" * 32
+        src_proj = "/home/ubuntu/Projects/Aneeq/one-auction/faisal"
+        tgt_proj = "/Users/aneeqkhurram007/Projects/Aneeq/one-auction-view/faisal"
+
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("macwshash01", tgt_proj, migrated=True)
+
+            # Seed existing diverged local conversation + stale records + shared blobs + other chat
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_batch([
+                    (f"composerData:{cid}", json.dumps({"composerId": cid, "name": "Old Mac Title", "lastUpdatedAt": 1000, "fullConversationHeadersOnly": []})),
+                    (f"bubbleId:{cid}:b1", json.dumps({"text": "old conflicting b1"})),
+                    (f"bubbleId:{cid}:b_stale", json.dumps({"text": "stale local bubble"})),
+                    (f"checkpointId:{cid}:cp_stale", json.dumps({"files": []})),
+                    (f"messageRequestContext:{cid}:ctx_stale", json.dumps({"stale": True})),
+                    ("composer.content.existing_shared_hash", "preserve-this-content-blob"),
+                    (f"agentKv:blob:{shared_blob_hex}", b"preserve-this-agent-blob"),
+                    (f"composerData:{other_cid}", json.dumps({"composerId": other_cid, "name": "Other Chat"})),
+                    (f"bubbleId:{other_cid}:b_other", json.dumps({"text": "untouched"})),
+                ])
+                # Pre-existing stale global header entry
+                cdb.write_json(
+                    "composer.composerHeaders",
+                    {
+                        "allComposers": [
+                            {
+                                "type": "head",
+                                "composerId": cid,
+                                "name": "Old Mac Title",
+                                "lastUpdatedAt": 1000,
+                                "workspaceIdentifier": {"id": "stale_ws_hash"},
+                            }
+                        ]
+                    },
+                    table="ItemTable",
+                )
+
+            snap = _base_snapshot(
+                composer_id=cid,
+                name="Authoritative WSL Title",
+                headers=[],
+                bubbles={
+                    "b1": {"text": "new wsl b1", "uri": {"scheme": "vscode-remote", "authority": "wsl+ubuntu", "path": f"{src_proj}/main.py", "external": f"vscode-remote://wsl%2Bubuntu{src_proj}/main.py"}},
+                    "b2": {"text": "new wsl b2"},
+                },
+                checkpoints={"cp1": {"files": [{"uri": {"path": f"{src_proj}/main.py"}}]}},
+                message_contexts={"ctx1": {"attached": f"{src_proj}/README.md"}},
+                content_blobs={"new_hash": "new-content-blob"},
+                agent_blobs={new_blob_hex: base64.b64encode(b"\x01\x02\x03\x04").decode("ascii")},
+                source_path=src_proj,
+            )
+            snap["composerData"]["workspaceIdentifier"] = {"id": "wsl_ws_hash", "uri": {"scheme": "vscode-remote", "authority": "wsl+ubuntu", "path": src_proj}}
+            snap["composerData"]["lastUpdatedAt"] = 9999
+            snap_path = env.write_snapshot(snap, f"{cid}.json.gz")
+
+            # Default import (replace_existing=False) MUST still refuse diverged chat untouched
+            self.assertFalse(importer.import_snapshot(snap_path, tgt_proj, target_workspace_dir=ws_dir))
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertIsNotNone(cdb.get_json(f"bubbleId:{cid}:b_stale"))
+
+            # Opt-in replace_existing=True atomically replaces per-composer records
+            self.assertTrue(
+                importer.import_snapshot(
+                    snap_path, tgt_proj, target_workspace_dir=ws_dir, replace_existing=True
+                )
+            )
+
+            with db.CursorDB(env.global_db) as cdb:
+                # Identifiers preserved, exact counts, zero stale keys
+                self.assertEqual(sorted(cdb.list_keys(f"bubbleId:{cid}:")), [f"bubbleId:{cid}:b1", f"bubbleId:{cid}:b2"])
+                self.assertEqual(cdb.list_keys(f"checkpointId:{cid}:"), [f"checkpointId:{cid}:cp1"])
+                self.assertEqual(cdb.list_keys(f"messageRequestContext:{cid}:"), [f"messageRequestContext:{cid}:ctx1"])
+
+                # composerData.workspaceIdentifier recalculated for destination macOS workspace
+                cd = cdb.get_json(f"composerData:{cid}")
+                self.assertEqual(cd["composerId"], cid)
+                self.assertEqual(cd["workspaceIdentifier"]["id"], "macwshash01")
+                self.assertEqual(cd["workspaceIdentifier"]["uri"]["scheme"], "file")
+                self.assertEqual(cd["workspaceIdentifier"]["uri"]["fsPath"], tgt_proj)
+
+                # vscode-remote URI inside bubble converted to valid local file:// URI
+                b1 = cdb.get_json(f"bubbleId:{cid}:b1")
+                self.assertEqual(b1["uri"]["scheme"], "file")
+                self.assertNotIn("authority", b1["uri"])
+                self.assertEqual(b1["uri"]["external"], f"file://{tgt_proj}/main.py")
+
+                # Shared blobs preserved + new blobs written byte-for-byte
+                self.assertEqual(cdb.get_disk_kv("composer.content.existing_shared_hash"), "preserve-this-content-blob")
+                self.assertEqual(cdb.get_disk_kv("composer.content.new_hash"), "new-content-blob")
+                self.assertEqual(cdb.get_item_binary(f"agentKv:blob:{shared_blob_hex}", table="cursorDiskKV"), b"preserve-this-agent-blob")
+                self.assertEqual(cdb.get_item_binary(f"agentKv:blob:{new_blob_hex}", table="cursorDiskKV"), b"\x01\x02\x03\x04")
+
+                # Unrelated conversation completely untouched
+                self.assertEqual(cdb.get_json(f"bubbleId:{other_cid}:b_other"), {"text": "untouched"})
+
+                # Global sidebar header refreshed in-place (not duplicated!)
+                headers = cdb.get_json("composer.composerHeaders", table="ItemTable")
+                matching = [c for c in headers["allComposers"] if c.get("composerId") == cid]
+                self.assertEqual(len(matching), 1)
+                self.assertEqual(matching[0]["name"], "Authoritative WSL Title")
+                self.assertEqual(matching[0]["lastUpdatedAt"], 9999)
+                self.assertEqual(matching[0]["workspaceIdentifier"]["id"], "macwshash01")
+
+    def test_replace_existing_updates_cursor_2x_workspace_all_composers(self):
+        cid = "56565656-5656-5656-5656-565656565656"
+        tgt_proj = "/Users/dev/legacy-proj"
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws2x", tgt_proj, migrated=False)
+            with db.CursorDB(ws_dir / "state.vscdb") as wcdb:
+                wcdb.write_json(
+                    "composer.composerData",
+                    {
+                        "allComposers": [{"composerId": cid, "name": "Stale 2x Name", "lastUpdatedAt": 1}],
+                        "selectedComposerIds": [cid],
+                    },
+                    table="ItemTable",
+                )
+            snap = _base_snapshot(composer_id=cid, name="Updated 2x Name", bubbles={"b1": {"text": "hi"}}, source_path=tgt_proj)
+            snap["composerData"]["lastUpdatedAt"] = 5555
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+            self.assertTrue(importer.import_snapshot(p, tgt_proj, target_workspace_dir=ws_dir, replace_existing=True))
+
+            with db.CursorDB(ws_dir / "state.vscdb") as wcdb:
+                ws_data = wcdb.get_json("composer.composerData", table="ItemTable")
+                matching = [c for c in ws_data["allComposers"] if c.get("composerId") == cid]
+                self.assertEqual(len(matching), 1)
+                self.assertEqual(matching[0]["name"], "Updated 2x Name")
+                self.assertEqual(matching[0]["lastUpdatedAt"], 5555)
+
+    def test_replace_composer_records_rollback_on_mid_transaction_error(self):
+        cid = "78787878-7878-7878-7878-787878787878"
+        with TempCursorEnv() as env:
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_batch([
+                    (f"composerData:{cid}", json.dumps({"composerId": cid, "name": "Keep Me"})),
+                    (f"bubbleId:{cid}:b_orig", json.dumps({"text": "original"})),
+                ])
+
+            # Passing an invalid value (dict instead of str/bytes) triggers sqlite3.InterfaceError
+            # during executemany AFTER DELETE statements have run -> rollback must restore original rows!
+            with db.CursorDB(env.global_db) as cdb:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    cdb.replace_composer_records(cid, [(f"composerData:{cid}", {"unserializable": True})])
+
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertEqual(cdb.get_json(f"composerData:{cid}"), {"composerId": cid, "name": "Keep Me"})
+                self.assertEqual(cdb.get_json(f"bubbleId:{cid}:b_orig"), {"text": "original"})
+
+    def test_delete_keys_by_prefix_escapes_sqlite_wildcards(self):
+        with TempCursorEnv() as env:
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_batch([
+                    ("bubbleId:task-toolu_123:b1", json.dumps({"text": "delete me"})),
+                    ("bubbleId:task-tooluX123:b1", json.dumps({"text": "must survive"})),
+                ])
+            with db.CursorDB(env.global_db) as cdb:
+                deleted = cdb.delete_keys_by_prefix("bubbleId:task-toolu_123:")
+                self.assertEqual(deleted, 1)
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertIsNone(cdb.get_json("bubbleId:task-toolu_123:b1"))
+                self.assertEqual(cdb.get_json("bubbleId:task-tooluX123:b1"), {"text": "must survive"})
+
+    def test_replace_existing_backs_up_conflicting_transcript_and_replaces_atomically(self):
+        cid = "90909090-9090-9090-9090-909090909090"
+        tgt_proj = "/Users/dev/transcript-proj"
+        sanitized = paths.sanitize_project_path(tgt_proj)
+
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("wstr", tgt_proj)
+            transcript_dir = env.projects_dir / sanitized / "agent-transcripts"
+            transcript_dir.mkdir(parents=True, exist_ok=True)
+            t_file = transcript_dir / f"{cid}.txt"
+            t_file.write_text("OLD MAC TRANSCRIPT", encoding="utf-8")
+
+            snap = _base_snapshot(
+                composer_id=cid,
+                bubbles={"b1": {"text": "hi"}},
+                transcript="NEW WSL TRANSCRIPT",
+                source_path=tgt_proj,
+            )
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+
+            # replace_existing=True backs up old transcript and writes new one
+            self.assertTrue(
+                importer.import_snapshot(p, tgt_proj, target_workspace_dir=ws_dir, replace_existing=True)
+            )
+            self.assertEqual(t_file.read_text(encoding="utf-8"), "NEW WSL TRANSCRIPT")
+            backups = list(transcript_dir.glob(f"{cid}.txt.backup_*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), "OLD MAC TRANSCRIPT")
+
+    def test_cmd_import_file_enforces_running_process_check_and_detects_grok_build(self):
+        with TempCursorEnv() as env:
+            snap = _base_snapshot(composer_id="abababab-abab-abab-abab-abababababab", bubbles={"b1": {"text": "hi"}})
+            p = env.write_snapshot(snap, "one.json.gz")
+
+            # Verify is_cursor_running detects Grok Build.app on macOS
+            fake_ps = mock.Mock(returncode=0, stdout="/Applications/Grok Build.app/Contents/MacOS/Grok Build\n")
+            with mock.patch("subprocess.run", return_value=fake_ps):
+                self.assertTrue(importer.is_cursor_running())
+
+            # Verify cmd_import --file aborts with SystemExit(1) when app is running and --force is False
+            args = mock.Mock(
+                all=False,
+                file=str(p),
+                project="/tmp/proj",
+                workspace=None,
+                force=False,
+                replace_existing=True,
+                sandbox_root=None,
+                preflight=False,
+            )
+            with mock.patch.object(cli, "is_cursor_running", return_value=True):
+                with self.assertRaises(SystemExit) as cm:
+                    cli.cmd_import(args)
+                self.assertEqual(cm.exception.code, 1)
+
+
+class TestSandboxAndPreflight(unittest.TestCase):
+    """Tests for explicit opt-in --sandbox-root isolation and read-only --preflight."""
+
+    def _make_sandbox_tree(
+        self,
+        root: Path,
+        ws_hash: str,
+        project_path: str,
+        create_transcript_dir: bool = True,
+    ) -> tuple[Path, Path, Path]:
+        global_dir = root / "User" / "globalStorage"
+        ws_dir = root / "User" / "workspaceStorage" / ws_hash
+        global_dir.mkdir(parents=True, exist_ok=True)
+        ws_dir.mkdir(parents=True, exist_ok=True)
+
+        global_db = global_dir / "state.vscdb"
+        _create_empty_vscdb(global_db)
+
+        ws_db = ws_dir / "state.vscdb"
+        _create_empty_vscdb(ws_db)
+        (ws_dir / "workspace.json").write_text(
+            json.dumps({"folder": f"file://{project_path}"}), encoding="utf-8"
+        )
+        with db.CursorDB(ws_db) as wcdb:
+            wcdb.write_json(
+                "composer.composerData",
+                {"selectedComposerIds": [], "hasMigratedComposerData": True},
+                table="ItemTable",
+            )
+
+        sanitized = paths.sanitize_project_path(project_path)
+        t_dir = root / ".cursor" / "projects" / sanitized / "agent-transcripts"
+        if create_transcript_dir:
+            t_dir.mkdir(parents=True, exist_ok=True)
+        return global_db, ws_dir, t_dir
+
+    def test_sandbox_redirects_all_storage_and_transcript_paths_with_no_home_fallback(self):
+        cid = "13131313-1313-1313-1313-131313131313"
+        project_path = "/Users/dev/sandbox-app"
+
+        with tempfile.TemporaryDirectory(prefix="cursaves-sb-") as tmp:
+            tmp_path = Path(tmp)
+            sandbox = tmp_path / "sandbox"
+            fake_home = tmp_path / "real_home"
+            sandbox.mkdir()
+            fake_home.mkdir()
+
+            # Create a decoy transcript in "real" home that MUST NOT be touched
+            sanitized = paths.sanitize_project_path(project_path)
+            decoy_t_dir = fake_home / ".cursor" / "projects" / sanitized / "agent-transcripts"
+            decoy_t_dir.mkdir(parents=True)
+            decoy_t_file = decoy_t_dir / f"{cid}.txt"
+            decoy_t_file.write_text("REAL HOME TRANSCRIPT", encoding="utf-8")
+
+            global_db, ws_dir, sb_t_dir = self._make_sandbox_tree(
+                sandbox, "sbhash001", project_path, create_transcript_dir=True
+            )
+            sb_t_file = sb_t_dir / f"{cid}.txt"
+            sb_t_file.write_text("OLD SANDBOX TRANSCRIPT", encoding="utf-8")
+
+            snap = _base_snapshot(
+                composer_id=cid,
+                name="Sandbox Chat",
+                bubbles={"b1": {"text": "sandbox msg"}},
+                transcript="NEW SANDBOX TRANSCRIPT",
+                source_path=project_path,
+            )
+            snap_path = tmp_path / f"{cid}.json.gz"
+            with gzip.open(snap_path, "wt", encoding="utf-8") as f:
+                json.dump(snap, f)
+
+            # Even with Path.home() pointing to fake_home and is_cursor_running() == True,
+            # --sandbox-root runs cleanly without --force and never touches fake_home.
+            args = mock.Mock(
+                all=False,
+                file=str(snap_path),
+                project=project_path,
+                workspace="sbhash001",
+                force=False,
+                replace_existing=True,
+                sandbox_root=str(sandbox),
+                preflight=False,
+            )
+            with mock.patch("pathlib.Path.home", return_value=fake_home), mock.patch.object(
+                cli, "is_cursor_running", return_value=True
+            ):
+                cli.cmd_import(args)
+
+            # Verify sandbox DB + backups + transcript were written inside sandbox
+            with db.CursorDB(global_db) as cdb:
+                self.assertEqual(cdb.get_json(f"bubbleId:{cid}:b1"), {"text": "sandbox msg"})
+            self.assertTrue(list(global_db.parent.glob("state.backup_*.vscdb")))
+            self.assertTrue(list(ws_dir.glob("state.backup_*.vscdb")))
+            self.assertEqual(sb_t_file.read_text(encoding="utf-8"), "NEW SANDBOX TRANSCRIPT")
+            self.assertEqual(len(list(sb_t_dir.glob(f"{cid}.txt.backup_*"))), 1)
+
+            # Decoy real home was completely untouched
+            self.assertEqual(decoy_t_file.read_text(encoding="utf-8"), "REAL HOME TRANSCRIPT")
+            self.assertEqual(list(decoy_t_dir.glob(f"{cid}.txt.backup_*")), [])
+
+    def test_sandbox_missing_user_dir_never_falls_back_to_real_home(self):
+        with tempfile.TemporaryDirectory(prefix="cursaves-sb-empty-") as tmp:
+            empty_sandbox = Path(tmp) / "empty_sb"
+            empty_sandbox.mkdir()
+            with paths.sandbox_context(empty_sandbox):
+                with self.assertRaises(paths.SandboxViolationError):
+                    paths.get_cursor_user_dir()
+
+    def test_sandbox_missing_workspace_fails_closed_and_preflight_creates_nothing(self):
+        cid = "14141414-1414-1414-1414-141414141414"
+        with tempfile.TemporaryDirectory(prefix="cursaves-sb-nows-") as tmp:
+            tmp_path = Path(tmp)
+            sandbox = tmp_path / "sandbox"
+            (sandbox / "User" / "globalStorage").mkdir(parents=True)
+            (sandbox / "User" / "workspaceStorage").mkdir(parents=True)
+            _create_empty_vscdb(sandbox / "User" / "globalStorage" / "state.vscdb")
+
+            snap = _base_snapshot(composer_id=cid, bubbles={"b1": {"text": "hi"}}, source_path="/Users/dev/missing")
+            snap_path = tmp_path / f"{cid}.json.gz"
+            with gzip.open(snap_path, "wt", encoding="utf-8") as f:
+                json.dump(snap, f)
+
+            with paths.sandbox_context(sandbox):
+                # Read-only preflight fails closed and creates zero directories/files
+                report = importer.preflight_import(snap_path, "/Users/dev/missing", replace_existing=True)
+                self.assertFalse(report["ok"])
+                self.assertEqual(list((sandbox / "User" / "workspaceStorage").iterdir()), [])
+                self.assertFalse((sandbox / ".cursor").exists())
+
+                # import_snapshot also fails closed without creating a random workspace
+                ok = importer.import_snapshot(snap_path, "/Users/dev/missing", replace_existing=True)
+                self.assertFalse(ok)
+                self.assertEqual(list((sandbox / "User" / "workspaceStorage").iterdir()), [])
+
+    def test_sandbox_prevents_symlink_escapes_for_db_workspace_and_transcripts(self):
+        cid = "15151515-1515-1515-1515-151515151515"
+        project_path = "/Users/dev/symlink-app"
+
+        with tempfile.TemporaryDirectory(prefix="cursaves-sb-sym-") as tmp:
+            tmp_path = Path(tmp)
+            outside = tmp_path / "outside"
+            outside.mkdir()
+            outside_db = outside / "real_state.vscdb"
+            _create_empty_vscdb(outside_db)
+            outside_t_dir = outside / "real_transcripts"
+            outside_t_dir.mkdir()
+            outside_t_file = outside_t_dir / f"{cid}.txt"
+            outside_t_file.write_text("DO NOT TOUCH", encoding="utf-8")
+
+            snap = _base_snapshot(
+                composer_id=cid,
+                bubbles={"b1": {"text": "payload"}},
+                transcript="INCOMING",
+                source_path=project_path,
+            )
+            snap_path = tmp_path / f"{cid}.json.gz"
+            with gzip.open(snap_path, "wt", encoding="utf-8") as f:
+                json.dump(snap, f)
+
+            # Case A: symlinked global DB pointing outside sandbox
+            sb_a = tmp_path / "sb_a"
+            (sb_a / "User" / "globalStorage").mkdir(parents=True)
+            (sb_a / "User" / "workspaceStorage").mkdir(parents=True)
+            os.symlink(outside_db, sb_a / "User" / "globalStorage" / "state.vscdb")
+            with paths.sandbox_context(sb_a):
+                with self.assertRaises(paths.SandboxViolationError):
+                    paths.get_global_db_path()
+
+            # Case B: symlinked transcript directory pointing outside sandbox
+            sb_b = tmp_path / "sb_b"
+            self._make_sandbox_tree(sb_b, "ws_sym", project_path, create_transcript_dir=False)
+            sanitized = paths.sanitize_project_path(project_path)
+            proj_parent = sb_b / ".cursor" / "projects" / sanitized
+            proj_parent.mkdir(parents=True)
+            os.symlink(outside_t_dir, proj_parent / "agent-transcripts")
+            with paths.sandbox_context(sb_b):
+                report = importer.preflight_import(
+                    snap_path, project_path, target_workspace_dir=sb_b / "User" / "workspaceStorage" / "ws_sym"
+                )
+                self.assertFalse(report["ok"])
+                with self.assertRaises(paths.SandboxViolationError):
+                    importer.import_snapshot(
+                        snap_path,
+                        project_path,
+                        target_workspace_dir=sb_b / "User" / "workspaceStorage" / "ws_sym",
+                        replace_existing=True,
+                    )
+            self.assertEqual(outside_t_file.read_text(encoding="utf-8"), "DO NOT TOUCH")
+
+            # Case C: symlinked workspace directory pointing outside sandbox
+            sb_c = tmp_path / "sb_c"
+            (sb_c / "User" / "globalStorage").mkdir(parents=True)
+            (sb_c / "User" / "workspaceStorage").mkdir(parents=True)
+            _create_empty_vscdb(sb_c / "User" / "globalStorage" / "state.vscdb")
+            outside_ws = outside / "outside_ws"
+            outside_ws.mkdir()
+            _create_empty_vscdb(outside_ws / "state.vscdb")
+            (outside_ws / "workspace.json").write_text(
+                json.dumps({"folder": f"file://{project_path}"}), encoding="utf-8"
+            )
+            os.symlink(outside_ws, sb_c / "User" / "workspaceStorage" / "ws_escape")
+            with paths.sandbox_context(sb_c):
+                with self.assertRaises(paths.SandboxViolationError):
+                    paths.resolve_workspace_in_storage("ws_escape")
+
+    def test_sandbox_backup_and_pruning_containment_blocks_outside_unlink(self):
+        with tempfile.TemporaryDirectory(prefix="cursaves-sb-bak-") as tmp:
+            tmp_path = Path(tmp)
+            sandbox = tmp_path / "sandbox"
+            outside = tmp_path / "outside"
+            outside.mkdir()
+            outside_victim = outside / "victim.vscdb"
+            outside_victim.write_bytes(b"IMPORTANT OUTSIDE FILE")
+
+            global_db, _, _ = self._make_sandbox_tree(sandbox, "wsbak", "/Users/dev/bak")
+
+            # Create 2 normal older backups + 1 oldest symlink pointing outside sandbox
+            for idx, ts in enumerate(("20250101_000001", "20250101_000002")):
+                b = global_db.parent / f"state.backup_{ts}.vscdb"
+                b.write_bytes(b"old-backup")
+                os.utime(b, (1000 + idx, 1000 + idx))
+
+            evil_stale = global_db.parent / "state.backup_20240101_000000.vscdb"
+            os.symlink(outside_victim, evil_stale)
+            os.utime(evil_stale, (500, 500), follow_symlinks=False)
+
+            with paths.sandbox_context(sandbox):
+                with self.assertRaises(paths.SandboxViolationError):
+                    db.backup_db(global_db, keep=2)
+
+            # The outside victim file MUST still exist intact
+            self.assertTrue(outside_victim.exists())
+            self.assertEqual(outside_victim.read_bytes(), b"IMPORTANT OUTSIDE FILE")
+
+    def test_preflight_cli_is_read_only_and_default_non_sandbox_unchanged(self):
+        cid = "16161616-1616-1616-1616-161616161616"
+        project_path = "/Users/dev/preflight-app"
+
+        with tempfile.TemporaryDirectory(prefix="cursaves-pf-") as tmp:
+            tmp_path = Path(tmp)
+            sandbox = tmp_path / "sandbox"
+            global_db, ws_dir, _ = self._make_sandbox_tree(
+                sandbox, "wspf001", project_path, create_transcript_dir=False
+            )
+
+            snap = _base_snapshot(composer_id=cid, bubbles={"b1": {"text": "pf"}}, source_path=project_path)
+            snap_path = tmp_path / f"{cid}.json.gz"
+            with gzip.open(snap_path, "wt", encoding="utf-8") as f:
+                json.dump(snap, f)
+
+            before_files = sorted(str(p.relative_to(sandbox)) for p in sandbox.rglob("*"))
+            args = mock.Mock(
+                all=False,
+                file=str(snap_path),
+                project=project_path,
+                workspace="wspf001",
+                force=False,
+                replace_existing=True,
+                sandbox_root=str(sandbox),
+                preflight=True,
+            )
+            cli.cmd_import(args)
+            after_files = sorted(str(p.relative_to(sandbox)) for p in sandbox.rglob("*"))
+
+            # Zero files or directories created during --preflight
+            self.assertEqual(before_files, after_files)
+            with db.CursorDB(global_db) as cdb:
+                self.assertIsNone(cdb.get_json(f"composerData:{cid}"))
+
+            # Verify sandbox context cleaned up and default non-sandbox state is None
+            self.assertIsNone(paths.get_sandbox_root())
+
+    @staticmethod
+    def _sha256(p: Path) -> str:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    def test_all_with_sandbox_root_is_rejected_before_any_filesystem_access(self):
+        with tempfile.TemporaryDirectory(prefix="cursaves-sb-all-") as tmp:
+            tmp_path = Path(tmp)
+            sandbox = tmp_path / "sandbox"
+            sandbox.mkdir()
+            fake_home = tmp_path / "fake_home"
+            fake_home.mkdir()
+
+            # Both execution and --preflight must reject --all --sandbox-root immediately
+            for preflight_flag in (False, True):
+                args = mock.Mock(
+                    all=True,
+                    file=None,
+                    project="/Users/dev/app",
+                    workspace=None,
+                    force=False,
+                    replace_existing=False,
+                    sandbox_root=str(sandbox),
+                    preflight=preflight_flag,
+                )
+                with mock.patch("pathlib.Path.home", return_value=fake_home), mock.patch.object(
+                    paths, "get_snapshots_dir", side_effect=AssertionError("must not touch snapshots dir")
+                ):
+                    with self.assertRaises(SystemExit) as cm:
+                        cli.cmd_import(args)
+                    self.assertEqual(cm.exception.code, 1)
+
+            # Direct API calls under sandbox_context also fail closed immediately
+            with paths.sandbox_context(sandbox):
+                with mock.patch.object(
+                    paths, "get_snapshots_dir", side_effect=AssertionError("must not touch snapshots dir")
+                ):
+                    with self.assertRaises(paths.SandboxViolationError):
+                        importer.import_all_snapshots("/Users/dev/app")
+                    with self.assertRaises(paths.SandboxViolationError):
+                        importer.import_from_snapshot_dir(tmp_path, "/Users/dev/app")
+
+            self.assertFalse((fake_home / ".cursaves").exists())
+            self.assertEqual(list(sandbox.iterdir()), [])
+
+    def test_sandbox_requires_regular_workspace_json_in_preflight_and_import(self):
+        cid = "17171717-1717-1717-1717-171717171717"
+        project_path = "/Users/dev/no-meta"
+
+        with tempfile.TemporaryDirectory(prefix="cursaves-sb-nometa-") as tmp:
+            tmp_path = Path(tmp)
+            sandbox = tmp_path / "sandbox"
+            global_db, ws_dir, _ = self._make_sandbox_tree(
+                sandbox, "wsnometa", project_path, create_transcript_dir=False
+            )
+            # Remove workspace.json
+            (ws_dir / "workspace.json").unlink()
+
+            snap = _base_snapshot(composer_id=cid, bubbles={"b1": {"text": "hi"}}, source_path=project_path)
+            snap_path = tmp_path / f"{cid}.json.gz"
+            with gzip.open(snap_path, "wt", encoding="utf-8") as f:
+                json.dump(snap, f)
+
+            with paths.sandbox_context(sandbox):
+                report = importer.preflight_import(
+                    snap_path, project_path, target_workspace_dir=ws_dir, replace_existing=True
+                )
+                self.assertFalse(report["ok"])
+                self.assertFalse((ws_dir / "workspace.json").exists())
+
+                ok = importer.import_snapshot(
+                    snap_path, project_path, target_workspace_dir=ws_dir, replace_existing=True
+                )
+                self.assertFalse(ok)
+                self.assertFalse((ws_dir / "workspace.json").exists())
+
+    def test_sandbox_immutability_on_diverged_refusal_malformed_and_sql_failure(self):
+        cid = "18181818-1818-1818-1818-181818181818"
+        project_path = "/Users/dev/immut-app"
+
+        with tempfile.TemporaryDirectory(prefix="cursaves-sb-immut-") as tmp:
+            tmp_path = Path(tmp)
+            sandbox = tmp_path / "sandbox"
+            global_db, ws_dir, t_dir = self._make_sandbox_tree(
+                sandbox, "wsimmut", project_path, create_transcript_dir=True
+            )
+            ws_db = ws_dir / "state.vscdb"
+            ws_meta = ws_dir / "workspace.json"
+            t_file = t_dir / f"{cid}.txt"
+            t_file.write_text("ORIGINAL SANDBOX TRANSCRIPT", encoding="utf-8")
+
+            # Seed existing diverged conversation in global DB
+            with db.CursorDB(global_db) as cdb:
+                cdb.write_batch([
+                    (f"composerData:{cid}", json.dumps({"composerId": cid, "name": "Local Chat", "fullConversationHeadersOnly": []})),
+                    (f"bubbleId:{cid}:b1", json.dumps({"text": "local version of b1"})),
+                    (f"bubbleId:{cid}:b_local", json.dumps({"text": "local only bubble"})),
+                ])
+
+            def snapshot_hashes():
+                return (
+                    self._sha256(global_db),
+                    self._sha256(ws_db),
+                    self._sha256(ws_meta),
+                    self._sha256(t_file),
+                    sorted(str(p.relative_to(sandbox)) for p in sandbox.rglob("*")),
+                )
+
+            baseline = snapshot_hashes()
+
+            # 1. Divergent snapshot with replace_existing=False must refuse with zero mutations or backups
+            div_snap = _base_snapshot(
+                composer_id=cid,
+                name="Incoming Diverged",
+                bubbles={"b1": {"text": "incoming conflicting b1"}, "b_inc": {"text": "incoming only"}},
+                transcript="INCOMING TRANSCRIPT",
+                source_path=project_path,
+            )
+            div_path = tmp_path / f"{cid}.json.gz"
+            with gzip.open(div_path, "wt", encoding="utf-8") as f:
+                json.dump(div_snap, f)
+
+            args = mock.Mock(
+                all=False,
+                file=str(div_path),
+                project=project_path,
+                workspace="wsimmut",
+                force=False,
+                replace_existing=False,
+                sandbox_root=str(sandbox),
+                preflight=False,
+            )
+            with self.assertRaises(SystemExit) as cm:
+                cli.cmd_import(args)
+            self.assertEqual(cm.exception.code, 1)
+            self.assertEqual(snapshot_hashes(), baseline)
+
+            # 2a. Malformed JSON snapshot leaves all sandbox files byte-for-byte unchanged
+            bad_json = tmp_path / "bad.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            with paths.sandbox_context(sandbox):
+                self.assertFalse(
+                    importer.import_snapshot(bad_json, project_path, target_workspace_dir=ws_dir, replace_existing=True)
+                )
+            self.assertEqual(snapshot_hashes(), baseline)
+
+            # 2b. Invalid base64 agent blob leaves all sandbox files byte-for-byte unchanged
+            bad_blob_snap = _base_snapshot(
+                composer_id=cid,
+                bubbles={"b1": {"text": "ok"}},
+                agent_blobs={"aa" * 32: "!!!not-base64!!!"},
+                source_path=project_path,
+            )
+            bad_blob_path = tmp_path / "bad_blob.json.gz"
+            with gzip.open(bad_blob_path, "wt", encoding="utf-8") as f:
+                json.dump(bad_blob_snap, f)
+            with paths.sandbox_context(sandbox):
+                self.assertFalse(
+                    importer.import_snapshot(bad_blob_path, project_path, target_workspace_dir=ws_dir, replace_existing=True)
+                )
+            self.assertEqual(snapshot_hashes(), baseline)
+
+            # 3. Simulated SQLite transaction failure rolls back DB and does NOT prematurely touch transcript
+            def failing_replace(self_cdb, composer_id_arg, items, table="cursorDiskKV"):
+                conn = self_cdb._get_write_conn()
+                conn.execute("BEGIN")
+                conn.execute(f"DELETE FROM {table} WHERE key = ?", (f"composerData:{composer_id_arg}",))
+                conn.rollback()
+                raise sqlite3.OperationalError("simulated disk full")
+
+            with paths.sandbox_context(sandbox):
+                with mock.patch.object(db.CursorDB, "replace_composer_records", failing_replace):
+                    self.assertFalse(
+                        importer.import_snapshot(
+                            div_path,
+                            project_path,
+                            target_workspace_dir=ws_dir,
+                            skip_backup=True,
+                            replace_existing=True,
+                        )
+                    )
+            with db.CursorDB(global_db) as cdb:
+                self.assertEqual(cdb.get_json(f"bubbleId:{cid}:b1"), {"text": "local version of b1"})
+                self.assertEqual(cdb.get_json(f"bubbleId:{cid}:b_local"), {"text": "local only bubble"})
+            self.assertEqual(t_file.read_text(encoding="utf-8"), "ORIGINAL SANDBOX TRANSCRIPT")
+            self.assertEqual(list(t_dir.glob(f"{cid}.txt.backup_*")), [])
+
+    def test_preflight_on_populated_wal_dbs_leaves_all_hashes_and_sidecars_unchanged(self):
+        cid = "19191919-1919-1919-1919-191919191919"
+        project_path = "/Users/dev/wal-preflight"
+
+        with tempfile.TemporaryDirectory(prefix="cursaves-sb-wal-") as tmp:
+            tmp_path = Path(tmp)
+            sandbox = tmp_path / "sandbox"
+            global_db, ws_dir, t_dir = self._make_sandbox_tree(
+                sandbox, "wswal", project_path, create_transcript_dir=True
+            )
+            t_file = t_dir / f"{cid}.txt"
+            t_file.write_text("EXISTING TRANSCRIPT", encoding="utf-8")
+
+            # Enable WAL mode and leave an active WAL file on global_db
+            conn = sqlite3.connect(str(global_db))
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)",
+                (f"composerData:{cid}", json.dumps({"composerId": cid, "name": "WAL Chat", "fullConversationHeadersOnly": []})),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)",
+                (f"bubbleId:{cid}:b1", json.dumps({"text": "wal row"})),
+            )
+            conn.commit()
+            # Keep connection open briefly while capturing WAL/SHM if created, then close
+            conn.close()
+
+            snap = _base_snapshot(composer_id=cid, bubbles={"b1": {"text": "other"}}, source_path=project_path)
+            snap_path = tmp_path / f"{cid}.json.gz"
+            with gzip.open(snap_path, "wt", encoding="utf-8") as f:
+                json.dump(snap, f)
+
+            def full_tree_hashes():
+                return {
+                    str(p.relative_to(sandbox)): self._sha256(p)
+                    for p in sorted(sandbox.rglob("*"))
+                    if p.is_file()
+                }
+
+            before = full_tree_hashes()
+            args = mock.Mock(
+                all=False,
+                file=str(snap_path),
+                project=project_path,
+                workspace="wswal",
+                force=False,
+                replace_existing=True,
+                sandbox_root=str(sandbox),
+                preflight=True,
+            )
+            cli.cmd_import(args)
+            after = full_tree_hashes()
+            self.assertEqual(before, after)
+
+    def test_sandbox_rejects_wal_shm_user_dotcursor_and_workspace_json_symlinks(self):
+        cid = "20202020-2020-2020-2020-202020202020"
+        project_path = "/Users/dev/sym-extra"
+
+        with tempfile.TemporaryDirectory(prefix="cursaves-sb-sym2-") as tmp:
+            tmp_path = Path(tmp)
+            outside = tmp_path / "outside"
+            outside.mkdir()
+            outside_wal = outside / "outside.wal"
+            outside_wal.write_bytes(b"WAL-SENTINEL")
+            outside_shm = outside / "outside.shm"
+            outside_shm.write_bytes(b"SHM-SENTINEL")
+            outside_user = outside / "outside_user"
+            outside_user.mkdir()
+            outside_dotcursor = outside / "outside_dotcursor"
+            outside_dotcursor.mkdir()
+            outside_ws_json = outside / "outside_workspace.json"
+            outside_ws_json.write_text(json.dumps({"folder": f"file://{project_path}"}), encoding="utf-8")
+
+            snap = _base_snapshot(composer_id=cid, bubbles={"b1": {"text": "x"}}, source_path=project_path)
+            snap_path = tmp_path / f"{cid}.json.gz"
+            with gzip.open(snap_path, "wt", encoding="utf-8") as f:
+                json.dump(snap, f)
+
+            # 1. state.vscdb-wal symlink outside sandbox
+            sb_wal = tmp_path / "sb_wal"
+            gdb, wsd, _ = self._make_sandbox_tree(sb_wal, "ws1", project_path, create_transcript_dir=False)
+            os.symlink(outside_wal, gdb.parent / "state.vscdb-wal")
+            with paths.sandbox_context(sb_wal):
+                report = importer.preflight_import(snap_path, project_path, target_workspace_dir=wsd)
+                self.assertFalse(report["ok"])
+                with self.assertRaises(paths.SandboxViolationError):
+                    importer.import_snapshot(snap_path, project_path, target_workspace_dir=wsd, replace_existing=True)
+            self.assertEqual(outside_wal.read_bytes(), b"WAL-SENTINEL")
+
+            # 2. state.vscdb-shm symlink outside sandbox
+            sb_shm = tmp_path / "sb_shm"
+            gdb2, wsd2, _ = self._make_sandbox_tree(sb_shm, "ws2", project_path, create_transcript_dir=False)
+            os.symlink(outside_shm, gdb2.parent / "state.vscdb-shm")
+            with paths.sandbox_context(sb_shm):
+                report = importer.preflight_import(snap_path, project_path, target_workspace_dir=wsd2)
+                self.assertFalse(report["ok"])
+                with self.assertRaises(paths.SandboxViolationError):
+                    importer.import_snapshot(snap_path, project_path, target_workspace_dir=wsd2, replace_existing=True)
+            self.assertEqual(outside_shm.read_bytes(), b"SHM-SENTINEL")
+
+            # 3. User/ symlink outside sandbox
+            sb_user = tmp_path / "sb_user"
+            sb_user.mkdir()
+            os.symlink(outside_user, sb_user / "User")
+            with paths.sandbox_context(sb_user):
+                with self.assertRaises(paths.SandboxViolationError):
+                    paths.get_cursor_user_dir()
+
+            # 4. .cursor/ symlink outside sandbox
+            sb_dc = tmp_path / "sb_dc"
+            self._make_sandbox_tree(sb_dc, "ws4", project_path, create_transcript_dir=False)
+            os.symlink(outside_dotcursor, sb_dc / ".cursor")
+            with paths.sandbox_context(sb_dc):
+                with self.assertRaises(paths.SandboxViolationError):
+                    paths.get_cursor_projects_dir()
+
+            # 5. workspace.json symlink outside sandbox
+            sb_wj = tmp_path / "sb_wj"
+            _, wsd5, _ = self._make_sandbox_tree(sb_wj, "ws5", project_path, create_transcript_dir=False)
+            (wsd5 / "workspace.json").unlink()
+            os.symlink(outside_ws_json, wsd5 / "workspace.json")
+            with paths.sandbox_context(sb_wj):
+                report = importer.preflight_import(snap_path, project_path, target_workspace_dir=wsd5)
+                self.assertFalse(report["ok"])
+                with self.assertRaises(paths.SandboxViolationError):
+                    importer.import_snapshot(snap_path, project_path, target_workspace_dir=wsd5, replace_existing=True)
+            self.assertEqual(outside_ws_json.read_text(encoding="utf-8"), json.dumps({"folder": f"file://{project_path}"}))
+
+    def test_cursor_db_read_copy_is_query_only_and_cleans_up_on_close_and_error(self):
+        with tempfile.TemporaryDirectory(prefix="cursaves-rc-") as tmp:
+            db_path = Path(tmp) / "state.vscdb"
+            _create_empty_vscdb(db_path)
+
+            # Query-only enforcement and cleanup on close
+            cdb = db.CursorDB(db_path)
+            conn = cdb._ensure_read_copy()
+            tmp_dir = cdb._tmp_path.parent
+            self.assertTrue(tmp_dir.exists())
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute("INSERT INTO ItemTable (key, value) VALUES ('k', 'v')")
+            cdb.close()
+            self.assertFalse(tmp_dir.exists())
+
+            # Cleanup on error during _ensure_read_copy
+            created_dirs: list[str] = []
+            orig_mkdtemp = tempfile.mkdtemp
+
+            def track_mkdtemp(*args, **kwargs):
+                d = orig_mkdtemp(*args, **kwargs)
+                created_dirs.append(d)
+                return d
+
+            cdb2 = db.CursorDB(db_path)
+            with mock.patch("tempfile.mkdtemp", side_effect=track_mkdtemp), mock.patch(
+                "shutil.copy2", side_effect=OSError("simulated copy failure")
+            ):
+                with self.assertRaises(OSError):
+                    cdb2._ensure_read_copy()
+            self.assertEqual(len(created_dirs), 1)
+            self.assertFalse(Path(created_dirs[0]).exists())
 
 
 if __name__ == "__main__":

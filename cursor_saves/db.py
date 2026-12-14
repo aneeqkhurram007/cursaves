@@ -7,6 +7,17 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
+from . import paths
+
+
+def _escape_like_prefix(prefix: str) -> str:
+    """Escape SQLite LIKE wildcard characters (\\, %, _) for exact prefix matching."""
+    return (
+        prefix.replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+
 
 class CursorDB:
     """Safe interface to a Cursor state.vscdb database.
@@ -22,32 +33,60 @@ class CursorDB:
         self._conn: Optional[sqlite3.Connection] = None
 
     def _ensure_read_copy(self) -> sqlite3.Connection:
-        """Copy the database to a temp file and open a read-only connection."""
+        """Copy the database to a private temp directory and open a read-only connection.
+
+        Note: creates a temporary read-only copy in system temp
+        (``tempfile.mkdtemp(prefix="cursaves-")``, mode ``0700``), which lives
+        outside any ``--sandbox-root``. This connection is strictly read-only
+        (``PRAGMA query_only = ON``), never writes to ``self.db_path``, and the
+        temp directory is always removed on ``close()`` or on any setup error.
+        """
         if self._conn is not None:
             return self._conn
+
+        paths.assert_path_in_sandbox(self.db_path.parent, "read_database_dir")
+        paths.assert_path_in_sandbox(self.db_path, "read_database")
+        for suffix in ("-wal", "-shm"):
+            sidecar = self.db_path.parent / (self.db_path.name + suffix)
+            if sidecar.exists() or sidecar.is_symlink():
+                paths.assert_path_in_sandbox(sidecar, f"read_database{suffix}")
 
         if not self.db_path.exists():
             raise FileNotFoundError(f"Database not found: {self.db_path}")
 
-        # Copy the main db file and any WAL/SHM files
+        # Copy the main db file and any WAL/SHM files into a private temp dir
         tmp_dir = tempfile.mkdtemp(prefix="cursaves-")
         tmp_db = Path(tmp_dir) / "state.vscdb"
-        shutil.copy2(self.db_path, tmp_db)
-
-        # Also copy WAL and SHM if they exist (needed for recent writes)
-        for suffix in ("-wal", "-shm"):
-            wal_file = self.db_path.parent / (self.db_path.name + suffix)
-            if wal_file.exists():
-                shutil.copy2(wal_file, Path(tmp_dir) / (tmp_db.name + suffix))
-
-        self._tmp_path = tmp_db
-        self._conn = sqlite3.connect(str(tmp_db))
-        # Checkpoint WAL into main db for consistent reads
+        conn: Optional[sqlite3.Connection] = None
         try:
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.OperationalError:
-            pass  # Not in WAL mode, that's fine
-        return self._conn
+            shutil.copy2(self.db_path, tmp_db)
+
+            # Also copy WAL and SHM if they exist (needed for recent writes)
+            for suffix in ("-wal", "-shm"):
+                wal_file = self.db_path.parent / (self.db_path.name + suffix)
+                if wal_file.exists():
+                    shutil.copy2(wal_file, Path(tmp_dir) / (tmp_db.name + suffix))
+
+            conn = sqlite3.connect(str(tmp_db))
+            # Checkpoint WAL into the temp copy only for consistent reads
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass  # Not in WAL mode, that's fine
+            # Enforce read-only mode on the temp connection
+            conn.execute("PRAGMA query_only = ON")
+
+            self._tmp_path = tmp_db
+            self._conn = conn
+            return self._conn
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
 
     def close(self):
         """Close connections and clean up temp files."""
@@ -110,11 +149,7 @@ class CursorDB:
         conn = self._ensure_read_copy()
         try:
             if prefix:
-                escaped = (
-                    prefix.replace("\\", "\\\\")
-                    .replace("%", "\\%")
-                    .replace("_", "\\_")
-                )
+                escaped = _escape_like_prefix(prefix)
                 rows = conn.execute(
                     f"SELECT key FROM {table} WHERE key LIKE ? ESCAPE '\\'",
                     (escaped + "%",),
@@ -167,6 +202,13 @@ class CursorDB:
 
     def _get_write_conn(self) -> sqlite3.Connection:
         """Get or create a connection for write operations on the ORIGINAL database."""
+        paths.assert_path_in_sandbox(self.db_path.parent, "database_dir")
+        paths.assert_path_in_sandbox(self.db_path, "database")
+        for suffix in ("-wal", "-shm"):
+            paths.assert_path_in_sandbox(
+                self.db_path.parent / (self.db_path.name + suffix),
+                f"database{suffix}",
+            )
         if not hasattr(self, "_write_conn") or self._write_conn is None:
             self._write_conn = sqlite3.connect(str(self.db_path))
         return self._write_conn
@@ -248,16 +290,74 @@ class CursorDB:
             raise
 
     def delete_keys_by_prefix(self, prefix: str, table: str = "cursorDiskKV") -> int:
-        """Delete all keys matching a prefix on the ORIGINAL database.
+        """Delete all keys matching an exact prefix on the ORIGINAL database.
 
+        Escapes SQLite LIKE wildcards (%, _, \\) so prefixes containing
+        underscores (e.g. subagent IDs) never match unrelated keys.
         Returns the number of rows deleted.
         """
         conn = self._get_write_conn()
+        escaped = _escape_like_prefix(prefix)
         cur = conn.execute(
-            f"DELETE FROM {table} WHERE key LIKE ?", (prefix + "%",)
+            f"DELETE FROM {table} WHERE key LIKE ? ESCAPE '\\'",
+            (escaped + "%",),
         )
         conn.commit()
         return cur.rowcount
+
+    def replace_composer_records(
+        self,
+        composer_id: str,
+        items: list[tuple[str, Any]],
+        table: str = "cursorDiskKV",
+    ) -> int:
+        """Atomically replace all per-conversation records for ``composer_id``.
+
+        Inside a single SQLite transaction:
+          1. Deletes ``composerData:{composer_id}``
+          2. Deletes exact prefixes ``bubbleId:{composer_id}:``,
+             ``checkpointId:{composer_id}:``, and
+             ``messageRequestContext:{composer_id}:``
+          3. Inserts/replaces all ``items`` (including shared ``composer.content.*``
+             and ``agentKv:blob:*`` records without deleting any existing shared blobs)
+
+        If any statement fails, the entire transaction is rolled back so prior
+        local records remain intact. Returns total rows deleted prior to insert.
+        """
+        conn = self._get_write_conn()
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        try:
+            deleted = 0
+            cur = conn.execute(
+                f"DELETE FROM {table} WHERE key = ?",
+                (f"composerData:{composer_id}",),
+            )
+            deleted += cur.rowcount
+
+            for prefix in (
+                f"bubbleId:{composer_id}:",
+                f"checkpointId:{composer_id}:",
+                f"messageRequestContext:{composer_id}:",
+            ):
+                escaped = _escape_like_prefix(prefix)
+                cur = conn.execute(
+                    f"DELETE FROM {table} WHERE key LIKE ? ESCAPE '\\'",
+                    (escaped + "%",),
+                )
+                deleted += cur.rowcount
+
+            if items:
+                conn.executemany(
+                    f"INSERT OR REPLACE INTO {table} (key, value) VALUES (?, ?)",
+                    items,
+                )
+            conn.commit()
+            return deleted
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
 
 
 
@@ -274,24 +374,33 @@ def backup_db(db_path: Path, keep: int = 2) -> Path:
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_path = db_path.parent / f"{db_path.stem}.backup_{timestamp}{db_path.suffix}"
+    paths.assert_path_in_sandbox(db_path.parent, "backup_dir")
+    paths.assert_path_in_sandbox(db_path, "backup_source_db")
+    paths.assert_path_in_sandbox(backup_path, "backup_db")
     shutil.copy2(db_path, backup_path)
 
     for suffix in ("-wal", "-shm"):
         wal = db_path.parent / (db_path.name + suffix)
         if wal.exists():
-            shutil.copy2(wal, db_path.parent / (backup_path.name + suffix))
+            dest_sidecar = db_path.parent / (backup_path.name + suffix)
+            paths.assert_path_in_sandbox(wal, f"backup_source{suffix}")
+            paths.assert_path_in_sandbox(dest_sidecar, f"backup{suffix}")
+            shutil.copy2(wal, dest_sidecar)
 
     # Clean up old backups, keeping only the newest `keep`
     pattern = f"{db_path.stem}.backup_*{db_path.suffix}"
     old_backups = sorted(
         db_path.parent.glob(pattern),
-        key=lambda p: p.stat().st_mtime,
+        key=lambda p: p.lstat().st_mtime,
         reverse=True,
     )
     for stale in old_backups[keep:]:
+        paths.assert_path_in_sandbox(stale, "stale_backup")
         stale.unlink(missing_ok=True)
         for suffix in ("-wal", "-shm"):
             sidecar = stale.parent / (stale.name + suffix)
-            sidecar.unlink(missing_ok=True)
+            if sidecar.exists() or sidecar.is_symlink():
+                paths.assert_path_in_sandbox(sidecar, f"stale_backup{suffix}")
+                sidecar.unlink(missing_ok=True)
 
     return backup_path

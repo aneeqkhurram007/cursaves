@@ -15,14 +15,17 @@ from .importer import (
     doctor_audit,
     doctor_recover,
     find_snapshot_dir_for_project,
+    format_preflight_report,
     format_sync_status,
     get_push_status_for_conversation,
     get_sync_status_for_snapshot,
     import_all_snapshots,
     import_from_snapshot_dir,
     import_snapshot,
+    is_cursor_running,
     list_snapshot_projects,
     list_snapshot_files,
+    preflight_import,
     read_snapshot_file,
     read_snapshot_meta,
     repair_missing_blobs,
@@ -111,7 +114,10 @@ def _resolve_workspace_for_import(args) -> tuple[str, "Path | None"]:
     from pathlib import Path
 
     if hasattr(args, "workspace") and args.workspace:
-        ws = paths.resolve_workspace(args.workspace)
+        if paths.get_sandbox_root() is not None:
+            ws = paths.resolve_workspace_in_storage(args.workspace)
+        else:
+            ws = paths.resolve_workspace(args.workspace)
         if ws is None:
             print(
                 f"Error: No workspace matching '{args.workspace}'.\n"
@@ -426,31 +432,119 @@ def cmd_checkpoint(args):
 
 def cmd_import(args):
     """Import conversation snapshots."""
-    project_path = _resolve_project(args)
+    sandbox_root_arg = getattr(args, "sandbox_root", None)
+    preflight = getattr(args, "preflight", False)
+    replace_existing = getattr(args, "replace_existing", False)
 
-    if args.all:
-        print(f"Importing all snapshots for {project_path}...")
-        success, failure = import_all_snapshots(
-            project_path,
-            force=args.force,
+    if args.all and sandbox_root_arg:
+        print(
+            "Error: --all is not yet supported with --sandbox-root "
+            "(for both execution and --preflight).\n"
+            "Use --file <snapshot> with --sandbox-root instead.",
+            file=sys.stderr,
         )
-        print(f"\nDone: {success} imported, {failure} failed.")
-        if success > 0:
-            _maybe_reload(args)
-    elif args.file:
-        snapshot_path = Path(args.file)
-        if not snapshot_path.exists():
-            print(f"Error: File not found: {snapshot_path}", file=sys.stderr)
-            sys.exit(1)
-        print(f"Importing {snapshot_path.name}...")
-        if import_snapshot(snapshot_path, project_path):
-            print("Done.")
-            _maybe_reload(args)
-        else:
-            print("Import failed.", file=sys.stderr)
-            sys.exit(1)
-    else:
-        print("Error: Specify --all or --file <path>", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        with paths.sandbox_context(Path(sandbox_root_arg) if sandbox_root_arg else None):
+            project_path, workspace_dir = _resolve_workspace_for_import(args)
+
+            if args.file:
+                snapshot_path = Path(args.file)
+                if not snapshot_path.exists():
+                    print(f"Error: File not found: {snapshot_path}", file=sys.stderr)
+                    sys.exit(1)
+
+                if preflight:
+                    report = preflight_import(
+                        snapshot_path,
+                        project_path,
+                        target_workspace_dir=workspace_dir,
+                        replace_existing=replace_existing,
+                    )
+                    print(format_preflight_report(report))
+                    if not report["ok"]:
+                        sys.exit(1)
+                    return
+
+                if sandbox_root_arg:
+                    # Print exact resolved sandbox paths and fail closed before any write
+                    report = preflight_import(
+                        snapshot_path,
+                        project_path,
+                        target_workspace_dir=workspace_dir,
+                        replace_existing=replace_existing,
+                    )
+                    print(format_preflight_report(report))
+                    if not report["ok"]:
+                        sys.exit(1)
+                elif not args.force and is_cursor_running():
+                    print(
+                        "WARNING: Cursor / Grok Build is running. Close it FIRST (Cmd+Q / quit),\n"
+                        "then import, then reopen. If you import while the app is running,\n"
+                        "it will overwrite the sidebar registration on exit.\n"
+                        "Use --force to import anyway (not recommended).\n",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+                print(f"Importing {snapshot_path.name}...")
+                if import_snapshot(
+                    snapshot_path,
+                    project_path,
+                    target_workspace_dir=workspace_dir,
+                    replace_existing=replace_existing,
+                ):
+                    print("Done.")
+                    if not sandbox_root_arg:
+                        _maybe_reload(args)
+                else:
+                    print("Import failed.", file=sys.stderr)
+                    sys.exit(1)
+            elif args.all:
+                if preflight:
+                    user_dir = paths.get_cursor_user_dir()
+                    global_db = paths.get_global_db_path()
+                    ws_dir = workspace_dir
+                    if ws_dir is None:
+                        matches = paths.find_workspace_dirs_for_project(project_path)
+                        ws_dir = matches[0] if matches else None
+                    transcript_dir = paths.find_transcript_dir(project_path)
+                    print("Preflight (read-only — no files modified or created):")
+                    print(f"  Sandbox root:        {paths.get_sandbox_root() or '<none>'}")
+                    print(f"  Target project:      {project_path}")
+                    print(f"  Cursor User dir:     {user_dir.resolve(strict=False)}")
+                    print(f"  Global DB:           {global_db.resolve(strict=False)} (exists={global_db.exists()})")
+                    print(f"  Workspace dir:       {ws_dir.resolve(strict=False) if ws_dir else '<none>'}")
+                    print(
+                        f"  Workspace DB:        "
+                        f"{(ws_dir / 'state.vscdb').resolve(strict=False) if ws_dir else '<none>'}"
+                    )
+                    print(
+                        f"  Transcript dir:      "
+                        f"{transcript_dir.resolve(strict=False) if transcript_dir else '<none>'}"
+                    )
+                    if sandbox_root_arg and (not global_db.exists() or ws_dir is None or not (ws_dir / "state.vscdb").exists()):
+                        print("  Status:              FAILED (missing sandbox DB or workspace)", file=sys.stderr)
+                        sys.exit(1)
+                    print("  Status:              OK")
+                    return
+
+                print(f"Importing all snapshots for {project_path}...")
+                success, failure = import_all_snapshots(
+                    project_path,
+                    force=args.force,
+                    target_workspace_dir=workspace_dir,
+                    replace_existing=replace_existing,
+                )
+                print(f"\nDone: {success} imported, {failure} failed.")
+                if success > 0 and not sandbox_root_arg:
+                    _maybe_reload(args)
+            else:
+                print("Error: Specify --all or --file <path>", file=sys.stderr)
+                sys.exit(1)
+    except paths.SandboxViolationError as exc:
+        print(f"ERROR (sandbox): {exc}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -1779,6 +1873,29 @@ def main():
     p_import.add_argument("--all", action="store_true", help="Import all snapshots for the project")
     p_import.add_argument("--file", "-f", help="Import a specific snapshot file")
     add_project_args(p_import)
+    p_import.add_argument(
+        "--replace-existing", action="store_true",
+        help=(
+            "Explicit opt-in authoritative replacement: atomically replace existing "
+            "per-conversation records for this chat with the snapshot version "
+            "(preserves shared blobs, updates sidebar metadata, backs up conflicting transcripts)"
+        ),
+    )
+    p_import.add_argument(
+        "--sandbox-root", default=None,
+        help=(
+            "Explicit opt-in sandbox root directory. Redirects globalStorage, "
+            "workspaceStorage, DB backups, and .cursor/projects transcripts strictly "
+            "inside this directory with containment assertions and no fallback to real home."
+        ),
+    )
+    p_import.add_argument(
+        "--preflight", action="store_true",
+        help=(
+            "Read-only preflight: print all resolved database, workspace, backup, "
+            "and transcript paths and exit without modifying or creating any files."
+        ),
+    )
     p_import.add_argument(
         "--force", action="store_true",
         help="Suppress the Cursor-running warning",
