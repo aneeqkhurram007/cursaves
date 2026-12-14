@@ -375,10 +375,14 @@ def backup_db(db_path: Path, keep: int = 2) -> Path:
     incomplete destination file, preserves the original database, and skips
     retention pruning.
 
-    Keeps only the most recent ``keep`` backups (default 2) and prunes older ones
-    only after the new backup has been verified.
+    Keeps only the most recent ``keep`` backups (default 2; must be ``>= 1`` so
+    the newly created backup is always retained) and prunes older ones only
+    after the new backup has been verified.
     """
     from datetime import datetime
+
+    if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
+        raise ValueError(f"keep must be an integer >= 1, got {keep!r}")
 
     db_path = Path(db_path)
     paths.assert_path_in_sandbox(db_path.parent, "backup_dir")
@@ -444,10 +448,21 @@ def backup_db(db_path: Path, keep: int = 2) -> Path:
                     conn.close()
                 except Exception:
                     pass
-        backup_path.unlink(missing_ok=True)
+        if backup_path.exists() or backup_path.is_symlink():
+            paths.assert_path_in_sandbox(backup_path, "incomplete_backup")
+            if backup_path.is_symlink():
+                raise paths.SandboxViolationError(
+                    f"Refusing to unlink symlink during backup cleanup: {backup_path}"
+                )
+            backup_path.unlink(missing_ok=True)
         for suffix in ("-wal", "-shm"):
             stray = backup_path.parent / (backup_path.name + suffix)
-            if stray.exists() and not stray.is_symlink():
+            if stray.exists() or stray.is_symlink():
+                paths.assert_path_in_sandbox(stray, f"incomplete_backup{suffix}")
+                if stray.is_symlink():
+                    raise paths.SandboxViolationError(
+                        f"Refusing to unlink symlink sidecar during backup cleanup: {stray}"
+                    )
                 stray.unlink(missing_ok=True)
         raise
 

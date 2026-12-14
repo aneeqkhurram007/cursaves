@@ -2253,6 +2253,36 @@ class TestBackupDBIntegrity(unittest.TestCase):
             self.assertEqual(list((sandbox / "User" / "globalStorage").glob("state.backup_*.vscdb")), [])
             self.assertEqual(list(outside.glob("*.backup_*")), [])
 
+    def test_backup_db_validates_keep_and_handles_uri_special_chars(self):
+        with tempfile.TemporaryDirectory(prefix="cursaves-bak-uri-") as tmp:
+            # Directory containing spaces, '#', and '?' to exercise URI encoding
+            special_dir = Path(tmp) / "Application Support" / "My #1? Dir"
+            special_dir.mkdir(parents=True)
+            db_path = special_dir / "state.vscdb"
+            _create_empty_vscdb(db_path)
+
+            with db.CursorDB(db_path) as cdb:
+                cdb.write_json("composerData:uri-test", {"name": "URI Special Chars"})
+
+            # Negative and zero keep values must be rejected without creating backups
+            for bad_keep in (-2, -1, 0, False):
+                with self.assertRaises(ValueError):
+                    db.backup_db(db_path, keep=bad_keep)
+            self.assertEqual(list(special_dir.glob("state.backup_*.vscdb")), [])
+
+            # Valid backup with special characters in path succeeds and passes quick_check
+            backup_path = db.backup_db(db_path, keep=1)
+            self.assertTrue(backup_path.exists())
+            conn = sqlite3.connect(str(backup_path))
+            try:
+                self.assertEqual(conn.execute("PRAGMA quick_check").fetchall(), [("ok",)])
+                row = conn.execute(
+                    "SELECT value FROM cursorDiskKV WHERE key = ?", ("composerData:uri-test",)
+                ).fetchone()
+                self.assertEqual(json.loads(row[0])["name"], "URI Special Chars")
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
