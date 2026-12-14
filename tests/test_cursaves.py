@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from cursor_saves import content, db, export, importer, paths
+from cursor_saves import content, db, diagnostics, export, importer, paths
 
 
 def _create_empty_vscdb(db_path: Path) -> None:
@@ -938,6 +938,157 @@ class TestConflictDiagnostics(unittest.TestCase):
             )
             self.assertEqual(d3.status, "ambiguous")
             self.assertEqual(d3.reason, "no_comparable_ids_on_either_side")
+
+
+class TestBubblePayloadDiagnostics(unittest.TestCase):
+    """Tests for read-only recursive JSON payload diff diagnostics (diagnostics.py)."""
+
+    def test_recursive_json_diff_detects_all_categories_and_types(self):
+        local = {
+            "text": "LOCAL_SECRET_PROMPT",
+            "metadata": {"timestamp": 100, "extra_local": True},
+            "content": [{"value": "LOCAL_CODE_SNIPPET"}, {"value": "same"}],
+            "count": 1,
+            "flag": True,
+        }
+        incoming = {
+            "text": "INCOMING_SECRET_PROMPT",
+            "metadata": {"timestamp": 200, "extra_incoming": None},
+            "content": [{"value": "INCOMING_CODE_SNIPPET"}, {"value": "same"}, {"value": "extra"}],
+            "count": "1",
+            "flag": 1,
+        }
+        diffs = diagnostics.diff_json_structures(local, incoming)
+        by_path = {d.path: d for d in diffs}
+
+        self.assertEqual(by_path["$.text"].kind, "scalar_mismatch")
+        self.assertEqual((by_path["$.text"].local_type, by_path["$.text"].incoming_type), ("string", "string"))
+
+        self.assertEqual(by_path["$.metadata.timestamp"].kind, "scalar_mismatch")
+        self.assertEqual((by_path["$.metadata.timestamp"].local_type, by_path["$.metadata.timestamp"].incoming_type), ("number", "number"))
+
+        self.assertEqual(by_path["$.metadata.extra_local"].kind, "missing_on_incoming")
+        self.assertEqual((by_path["$.metadata.extra_local"].local_type, by_path["$.metadata.extra_local"].incoming_type), ("boolean", None))
+
+        self.assertEqual(by_path["$.metadata.extra_incoming"].kind, "missing_on_local")
+        self.assertEqual((by_path["$.metadata.extra_incoming"].local_type, by_path["$.metadata.extra_incoming"].incoming_type), (None, "null"))
+
+        self.assertEqual(by_path["$.content[0].value"].kind, "scalar_mismatch")
+        self.assertEqual(by_path["$.content[2]"].kind, "missing_on_local")
+        self.assertEqual(by_path["$.content[2]"].incoming_type, "object")
+
+        self.assertEqual(by_path["$.count"].kind, "type_mismatch")
+        self.assertEqual((by_path["$.count"].local_type, by_path["$.count"].incoming_type), ("number", "string"))
+
+        # bool vs int must be classified as boolean vs number (not both number!)
+        self.assertEqual(by_path["$.flag"].kind, "type_mismatch")
+        self.assertEqual((by_path["$.flag"].local_type, by_path["$.flag"].incoming_type), ("boolean", "number"))
+
+    def test_aggregation_path_rewriting_privacy_and_read_only_cli(self):
+        cid = "ffffffff-ffff-ffff-ffff-fffffffffff1"
+        src_path = "/home/ubuntu/Projects/demo"
+        tgt_path = "/Users/dev/Projects/demo"
+
+        local_bubbles = {}
+        inc_bubbles = {}
+        # 10 shared bubbles:
+        # - 1 identical (b00)
+        # - 9 mismatched:
+        #   - $.metadata.version differs in ALL 9 (ubiquitous: 100%)
+        #   - $.fileUri differs in 5 because local kept unrewritten WSL path while incoming gets rewritten to macOS
+        #   - $.rareNote differs in 2 (subset: 22.2%)
+        for i in range(10):
+            bid = f"b{i:02d}"
+            if i == 0:
+                b = {"text": "SAME_SECRET_0", "metadata": {"version": 1}, "fileUri": f"{tgt_path}/a.py"}
+                local_bubbles[bid] = b
+                inc_bubbles[bid] = dict(b, fileUri=f"{src_path}/a.py")
+            else:
+                local_b = {
+                    "text": f"LOCAL_SECRET_TEXT_{i}",
+                    "metadata": {"version": 1},
+                    "fileUri": f"{src_path}/f{i}.py" if i <= 5 else f"{tgt_path}/f{i}.py",
+                }
+                inc_b = {
+                    "text": f"LOCAL_SECRET_TEXT_{i}",
+                    "metadata": {"version": 2},
+                    "fileUri": f"{src_path}/f{i}.py",
+                }
+                if i in (1, 2):
+                    inc_b["rareNote"] = f"INCOMING_TOOL_ARG_SECRET_{i}"
+                local_bubbles[bid] = local_b
+                inc_bubbles[bid] = inc_b
+
+        with TempCursorEnv() as env:
+            items = [
+                (f"composerData:{cid}", json.dumps({"composerId": cid, "name": "Conflict Chat", "fullConversationHeadersOnly": []})),
+            ] + [
+                (f"bubbleId:{cid}:{bid}", json.dumps(bval, separators=(",", ":")))
+                for bid, bval in local_bubbles.items()
+            ]
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_batch(items)
+
+            snap = _base_snapshot(
+                composer_id=cid,
+                name="Conflict Chat",
+                headers=[],
+                bubbles=inc_bubbles,
+                source_path=src_path,
+            )
+            snap_path = env.write_snapshot(snap, f"{cid}.json.gz")
+            db_bytes_before = env.global_db.read_bytes()
+
+            report = diagnostics.diagnose_snapshot_bubble_payloads(
+                snap_path,
+                target_project_path=tgt_path,
+                global_db_path=env.global_db,
+            )
+
+            # Strictly read-only: DB bytes unchanged and no backup created
+            self.assertEqual(env.global_db.read_bytes(), db_bytes_before)
+            self.assertEqual(list(env.global_db.parent.glob("*.backup_*")), [])
+
+            self.assertEqual(report.total_shared_bubbles, 10)
+            self.assertEqual(report.mismatched_bubbles, 9)
+            self.assertEqual(report.path_stats["$.metadata.version"].bubble_count, 9)
+            self.assertEqual(report.path_stats["$.metadata.version"].scalar_mismatch, 9)
+            self.assertIn("$.metadata.version", report.ubiquitous_paths)
+
+            self.assertEqual(report.path_stats["$.fileUri"].bubble_count, 5)
+            self.assertIn("$.fileUri", report.rewrite_overlap_paths)
+            self.assertEqual(report.rewrite_path_counts["$.fileUri"], 10)
+
+            self.assertEqual(report.path_stats["$.rareNote"].bubble_count, 2)
+            self.assertEqual(report.path_stats["$.rareNote"].missing_on_local, 2)
+            self.assertIn("$.rareNote", report.subset_paths)
+
+            # Sample bubbles capped at 5
+            self.assertEqual(len(report.sample_bubbles), 5)
+
+            # Privacy: formatted output must NOT contain any secret text or tool args
+            text = diagnostics.format_diagnostic_report(report)
+            self.assertIn("$.metadata.version", text)
+            self.assertIn("$.fileUri", text)
+            self.assertIn("$.rareNote", text)
+            self.assertNotIn("LOCAL_SECRET_TEXT", text)
+            self.assertNotIn("INCOMING_TOOL_ARG_SECRET", text)
+            self.assertNotIn("SAME_SECRET_0", text)
+
+            # Standalone CLI runs cleanly
+            import io
+            from contextlib import redirect_stdout
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = diagnostics.main([
+                    "--target-project", tgt_path,
+                    "--snapshot", str(snap_path),
+                    "--global-db", str(env.global_db),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("$.metadata.version", out.getvalue())
+            self.assertNotIn("LOCAL_SECRET_TEXT", out.getvalue())
 
 
 if __name__ == "__main__":
