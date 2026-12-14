@@ -472,6 +472,21 @@ def export_conversation(
         # agent loop fails with "Blob not found" when continuing the chat.
         agent_blobs = _extract_agent_blobs(conv_data, _cdb)
 
+        # Native composerConvHeaders chunks (source of truth for header cache)
+        conv_header_prefix = f"composerConvHeaders:{composer_id}:"
+        conv_header_keys: list[tuple[int, str]] = []
+        for key in _cdb.list_keys(conv_header_prefix):
+            suffix = key[len(conv_header_prefix):]
+            if suffix.isdigit():
+                conv_header_keys.append((int(suffix), key))
+        conv_header_keys.sort(key=lambda item: item[0])
+
+        conv_headers: list = []
+        for _, key in conv_header_keys:
+            val = _cdb.get_json(key)
+            if isinstance(val, list):
+                conv_headers.extend(val)
+
         snapshot = {
             "version": 3,
             "exportedAt": datetime.now(timezone.utc).isoformat(),
@@ -483,6 +498,7 @@ def export_conversation(
             "composerData": conv_data,
             "contentBlobs": blobs,
             "bubbleEntries": bubbles,
+            "convHeaders": conv_headers,
             "checkpoints": checkpoints,
             "agentBlobs": agent_blobs,
             "transcript": get_transcript(project_path, composer_id),

@@ -2438,7 +2438,7 @@ class TestComposerConvHeadersSync(unittest.TestCase):
                     keys = sorted(cdb.list_keys(f"composerConvHeaders:{cid}:"))
                     self.assertEqual(
                         keys,
-                        [f"composerConvHeaders:{cid}:{idx:04d}" for idx in range(len(expected_lengths))],
+                        [f"composerConvHeaders:{cid}:{idx:06d}" for idx in range(len(expected_lengths))],
                     )
                     actual_lengths = [len(cdb.get_json(k)) for k in keys]
                     self.assertEqual(actual_lengths, expected_lengths)
@@ -2573,6 +2573,101 @@ class TestComposerConvHeadersSync(unittest.TestCase):
                         {"bubbleId": "b2", "type": 2, "startedAtMs": 5000},
                     ],
                 )
+
+    def test_export_captures_native_conv_headers_sorted_numerically(self):
+        cid = "31313131-3131-3131-3131-313131313131"
+        proj = "/Users/dev/export-conv-headers"
+        with TempCursorEnv() as env:
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_batch([
+                    (f"composerData:{cid}", json.dumps({
+                        "composerId": cid,
+                        "name": "Native Headers",
+                        "headerLog": {"generation": 7, "chunkSize": 256, "chunkCount": 3, "count": 3},
+                    })),
+                    (f"bubbleId:{cid}:b1", json.dumps({"type": 1, "text": "hi"})),
+                    (f"bubbleId:{cid}:b2", json.dumps({"type": 2, "text": "hello"})),
+                    (f"composerConvHeaders:{cid}:000002", json.dumps([{"bubbleId": "b2", "type": 2, "grouping": "g2"}])),
+                    (f"composerConvHeaders:{cid}:000000", json.dumps([{"bubbleId": "b1", "type": 1, "contentHeightHint": 40}])),
+                    (f"composerConvHeaders:{cid}:000010", json.dumps([{"bubbleId": "b10", "type": 2}])),
+                    (f"composerConvHeaders:{cid}:non_numeric", json.dumps([{"bubbleId": "ignored"}])),
+                ])
+
+            snap = export.export_conversation(proj, cid)
+            self.assertIsNotNone(snap)
+            self.assertEqual(snap["version"], 3)
+            self.assertEqual(
+                snap["convHeaders"],
+                [
+                    {"bubbleId": "b1", "type": 1, "contentHeightHint": 40},
+                    {"bubbleId": "b2", "type": 2, "grouping": "g2"},
+                    {"bubbleId": "b10", "type": 2},
+                ],
+            )
+
+    def test_install_native_conv_headers_updates_header_log_and_cleans_trailing_chunks(self):
+        cid = "32323232-3232-3232-3232-323232323232"
+        other_cid = "33333333-3333-3333-3333-333333333333"
+        proj = "/Users/dev/native-headers-import"
+
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("wsnh01", proj, migrated=True)
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_batch([
+                    (f"composerConvHeaders:{cid}:000000", json.dumps([{"bubbleId": "old0"}])),
+                    (f"composerConvHeaders:{cid}:000001", json.dumps([{"bubbleId": "old1"}])),
+                    (f"composerConvHeaders:{cid}:000002", json.dumps([{"bubbleId": "old2"}])),
+                    (f"composerConvHeaders:{other_cid}:000000", json.dumps([{"bubbleId": "keep"}])),
+                ])
+
+            # 3 bubbles, but native convHeaders has only 2 entries (source of truth)
+            native_headers = [
+                {"bubbleId": "b1", "type": 1, "contentHeightHint": 48},
+                {"bubbleId": "b2", "type": 2, "grouping": "assistant-1"},
+            ]
+            snap = _base_snapshot(
+                composer_id=cid,
+                bubbles={
+                    "b1": {"type": 1, "text": "q"},
+                    "b2": {"type": 2, "text": "a"},
+                    "b3": {"type": 2, "text": "internal"},
+                },
+                source_path=proj,
+            )
+            snap["composerData"]["headerLog"] = {
+                "generation": 42,
+                "chunkSize": 256,
+                "chunkCount": 99,
+                "count": 999,
+            }
+            snap["convHeaders"] = native_headers
+            snap_path = env.write_snapshot(snap)
+
+            self.assertTrue(
+                importer.import_snapshot(snap_path, proj, target_workspace_dir=ws_dir)
+            )
+
+            with db.CursorDB(env.global_db) as cdb:
+                keys = sorted(cdb.list_keys(f"composerConvHeaders:{cid}:"))
+                self.assertEqual(keys, [f"composerConvHeaders:{cid}:000000"])
+                self.assertEqual(cdb.get_json(keys[0]), native_headers)
+                # Other conversation untouched
+                self.assertEqual(
+                    cdb.get_json(f"composerConvHeaders:{other_cid}:000000"),
+                    [{"bubbleId": "keep"}],
+                )
+                # headerLog updated in-place preserving generation
+                cd = cdb.get_json(f"composerData:{cid}")
+                self.assertEqual(
+                    cd["headerLog"],
+                    {"generation": 42, "chunkSize": 256, "chunkCount": 1, "count": 2},
+                )
+
+            # Idempotent on repeated call
+            written, deleted = importer._install_native_conv_headers(
+                env.global_db, cid, native_headers
+            )
+            self.assertEqual((written, deleted), (0, 0))
 
 
 if __name__ == "__main__":

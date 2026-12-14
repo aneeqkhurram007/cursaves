@@ -1033,7 +1033,7 @@ def format_preflight_report(report: dict[str, Any]) -> str:
 
 
 _CONV_HEADER_CHUNK_SIZE = 256
-_CONV_HEADER_DEFAULT_PAD_WIDTH = 4
+_CONV_HEADER_DEFAULT_PAD_WIDTH = 6
 # Safe fallback bubble type when an imported bubble record omits "type"
 # (Cursor bubble types: 1 = user, 2 = assistant).
 _DEFAULT_CONV_HEADER_TYPE = 2
@@ -1204,6 +1204,94 @@ def _sync_composer_conv_headers(
             write_items, obsolete_keys, table="cursorDiskKV"
         )
         return len(new_entries), deleted_count
+    finally:
+        cdb.close()
+
+
+def _install_native_conv_headers(
+    global_db_path: Path,
+    composer_id: str,
+    conv_headers: list[Any],
+) -> tuple[int, int]:
+    """Install native ``composerConvHeaders:{composer_id}:{chunk}`` chunks verbatim.
+
+    - Rewrites chunks of 256 using the existing zero-padded key width
+      (defaulting to ``_CONV_HEADER_DEFAULT_PAD_WIDTH`` = 6 digits).
+    - Deletes obsolete trailing chunks strictly for ``composer_id``.
+    - In the same transaction (``write_and_delete_batch``), updates
+      ``composerData:{composer_id}.headerLog`` with ``chunkSize``, ``chunkCount``,
+      and ``count`` matching the installed chunks while keeping the exported
+      ``generation`` value unchanged.
+    - Idempotent and synthesizes no fields.
+
+    Returns ``(written_header_count, deleted_chunk_count)``.
+    """
+    prefix = f"composerConvHeaders:{composer_id}:"
+    composer_key = f"composerData:{composer_id}"
+    cdb = db.CursorDB(global_db_path)
+    try:
+        existing_keys = cdb.list_keys(prefix, table="cursorDiskKV")
+        numeric_chunks: list[tuple[int, str, str]] = []
+        for key in existing_keys:
+            suffix = key[len(prefix):]
+            if suffix.isdigit():
+                numeric_chunks.append((int(suffix), suffix, key))
+        numeric_chunks.sort(key=lambda item: item[0])
+
+        pad_width = max(
+            (len(suffix) for _, suffix, _ in numeric_chunks),
+            default=_CONV_HEADER_DEFAULT_PAD_WIDTH,
+        )
+
+        existing_raw_by_key: dict[str, Any] = {}
+        for _, _, key in numeric_chunks:
+            existing_raw_by_key[key] = cdb.get_json(key, table="cursorDiskKV")
+
+        new_chunks: list[tuple[str, list[Any]]] = []
+        for chunk_idx, start in enumerate(range(0, len(conv_headers), _CONV_HEADER_CHUNK_SIZE)):
+            chunk_key = f"{prefix}{chunk_idx:0{pad_width}d}"
+            new_chunks.append((chunk_key, conv_headers[start:start + _CONV_HEADER_CHUNK_SIZE]))
+
+        new_chunk_key_set = {k for k, _ in new_chunks}
+        obsolete_keys = [k for k in existing_keys if k not in new_chunk_key_set]
+
+        chunks_changed = bool(obsolete_keys)
+        if not chunks_changed:
+            for chunk_key, chunk_list in new_chunks:
+                if existing_raw_by_key.get(chunk_key) != chunk_list:
+                    chunks_changed = True
+                    break
+
+        composer_data = cdb.get_json(composer_key, table="cursorDiskKV")
+        header_log_changed = False
+        updated_composer_data: Optional[dict[str, Any]] = None
+        if isinstance(composer_data, dict):
+            existing_header_log = composer_data.get("headerLog")
+            new_header_log = dict(existing_header_log) if isinstance(existing_header_log, dict) else {}
+            new_header_log["chunkSize"] = _CONV_HEADER_CHUNK_SIZE
+            new_header_log["chunkCount"] = len(new_chunks)
+            new_header_log["count"] = len(conv_headers)
+            if existing_header_log != new_header_log:
+                header_log_changed = True
+                updated_composer_data = dict(composer_data)
+                updated_composer_data["headerLog"] = new_header_log
+
+        if not chunks_changed and not header_log_changed:
+            return 0, 0
+
+        write_items: list[tuple[str, str]] = [
+            (chunk_key, json.dumps(chunk_list, separators=(",", ":")))
+            for chunk_key, chunk_list in new_chunks
+        ]
+        if updated_composer_data is not None:
+            write_items.append(
+                (composer_key, json.dumps(updated_composer_data, separators=(",", ":")))
+            )
+
+        deleted_count = cdb.write_and_delete_batch(
+            write_items, obsolete_keys, table="cursorDiskKV"
+        )
+        return len(conv_headers), deleted_count
     finally:
         cdb.close()
 
@@ -1521,13 +1609,21 @@ def import_snapshot(
 
     # ── Step 2b: Synchronize composerConvHeaders cache chunks ───────
     try:
-        _sync_composer_conv_headers(
-            global_db_path,
-            composer_id,
-            bubble_entries,
-            composer_data=composer_data,
-            replace_existing=replace_existing,
-        )
+        native_conv_headers = snapshot.get("convHeaders")
+        if isinstance(native_conv_headers, list) and len(native_conv_headers) > 0:
+            _install_native_conv_headers(
+                global_db_path,
+                composer_id,
+                native_conv_headers,
+            )
+        else:
+            _sync_composer_conv_headers(
+                global_db_path,
+                composer_id,
+                bubble_entries,
+                composer_data=composer_data,
+                replace_existing=replace_existing,
+            )
     except Exception as exc:
         print(
             f"  ERROR: Failed synchronizing composerConvHeaders cache (transaction rolled back): {exc}",
