@@ -2128,5 +2128,131 @@ class TestSandboxAndPreflight(unittest.TestCase):
             self.assertFalse(Path(created_dirs[0]).exists())
 
 
+class TestBackupDBIntegrity(unittest.TestCase):
+    """Tests for SQLite online backup API integrity in db.backup_db()."""
+
+    def test_wal_mode_committed_data_backed_up_standalone_without_sidecars(self):
+        with tempfile.TemporaryDirectory(prefix="cursaves-bak-wal-") as tmp:
+            db_path = Path(tmp) / "state.vscdb"
+            _create_empty_vscdb(db_path)
+
+            # Open in WAL mode and commit data while keeping the writer connection open
+            writer = sqlite3.connect(str(db_path))
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute(
+                "INSERT INTO cursorDiskKV (key, value) VALUES (?, ?)",
+                ("composerData:wal-cid", json.dumps({"composerId": "wal-cid", "name": "WAL Data"})),
+            )
+            writer.commit()
+
+            try:
+                backup_path = db.backup_db(db_path, keep=2)
+            finally:
+                writer.close()
+
+            # Standalone backup: no -wal or -shm files created for the backup
+            self.assertTrue(backup_path.exists())
+            self.assertFalse((backup_path.parent / (backup_path.name + "-wal")).exists())
+            self.assertFalse((backup_path.parent / (backup_path.name + "-shm")).exists())
+
+            # Independently recoverable after source connection closes
+            conn = sqlite3.connect(str(backup_path))
+            try:
+                self.assertEqual(conn.execute("PRAGMA quick_check").fetchall(), [("ok",)])
+                row = conn.execute(
+                    "SELECT value FROM cursorDiskKV WHERE key = ?", ("composerData:wal-cid",)
+                ).fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(json.loads(row[0])["name"], "WAL Data")
+            finally:
+                conn.close()
+
+    def test_backup_verification_failure_cleans_up_incomplete_file_and_preserves_old_backups(self):
+        with tempfile.TemporaryDirectory(prefix="cursaves-bak-fail-") as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "state.vscdb"
+            _create_empty_vscdb(db_path)
+
+            # Seed 2 existing backups that must NOT be pruned when a new backup fails
+            old1 = tmp_path / "state.backup_20250101_000001_000000.vscdb"
+            old2 = tmp_path / "state.backup_20250101_000002_000000.vscdb"
+            old1.write_bytes(b"old1")
+            old2.write_bytes(b"old2")
+
+            orig_connect = sqlite3.connect
+            call_count = {"n": 0}
+
+            class _FakeBadVerifyConn:
+                def execute(self, sql, *args, **kwargs):
+                    cur = mock.Mock()
+                    cur.fetchall.return_value = [("corrupt page 1",)]
+                    return cur
+
+                def close(self):
+                    pass
+
+            def fake_connect(*args, **kwargs):
+                call_count["n"] += 1
+                # 1st connect = src_conn, 2nd = dst_conn, 3rd = verify_conn
+                if call_count["n"] == 3:
+                    return _FakeBadVerifyConn()
+                return orig_connect(*args, **kwargs)
+
+            with mock.patch("sqlite3.connect", side_effect=fake_connect):
+                with self.assertRaises(RuntimeError):
+                    db.backup_db(db_path, keep=2)
+
+            # Incomplete destination file removed; old backups preserved; original DB intact
+            backups = sorted(p.name for p in tmp_path.glob("state.backup_*.vscdb"))
+            self.assertEqual(backups, [old1.name, old2.name])
+            self.assertTrue(db_path.exists())
+
+    def test_backup_filename_collision_handling_and_retention_pruning(self):
+        with tempfile.TemporaryDirectory(prefix="cursaves-bak-col-") as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "state.vscdb"
+            _create_empty_vscdb(db_path)
+
+            # Force identical timestamp to verify exclusive collision suffixing (_1, _2)
+            class _FixedDatetime:
+                @classmethod
+                def now(cls):
+                    class _T:
+                        def strftime(self, fmt):
+                            return "20261214_210000_123456"
+                    return _T()
+
+            with mock.patch("datetime.datetime", _FixedDatetime):
+                b1 = db.backup_db(db_path, keep=5)
+                b2 = db.backup_db(db_path, keep=5)
+                b3 = db.backup_db(db_path, keep=2)
+
+            self.assertNotEqual(b1.name, b2.name)
+            self.assertNotEqual(b2.name, b3.name)
+            # After keep=2 on the 3rd verified backup, exactly 2 backups remain
+            remaining = list(tmp_path.glob("state.backup_*.vscdb"))
+            self.assertEqual(len(remaining), 2)
+
+    def test_backup_db_enforces_sandbox_containment(self):
+        with tempfile.TemporaryDirectory(prefix="cursaves-bak-sb-") as tmp:
+            tmp_path = Path(tmp)
+            sandbox = tmp_path / "sandbox"
+            outside = tmp_path / "outside"
+            (sandbox / "User" / "globalStorage").mkdir(parents=True)
+            outside.mkdir()
+            outside_db = outside / "real.vscdb"
+            _create_empty_vscdb(outside_db)
+
+            link_db = sandbox / "User" / "globalStorage" / "state.vscdb"
+            os.symlink(outside_db, link_db)
+
+            with paths.sandbox_context(sandbox):
+                with self.assertRaises(paths.SandboxViolationError):
+                    db.backup_db(link_db)
+
+            self.assertEqual(list((sandbox / "User" / "globalStorage").glob("state.backup_*.vscdb")), [])
+            self.assertEqual(list(outside.glob("*.backup_*")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

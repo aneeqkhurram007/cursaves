@@ -1,11 +1,13 @@
 """Safe SQLite reader/writer for Cursor's state.vscdb databases."""
 
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote
 
 from . import paths
 
@@ -362,32 +364,94 @@ class CursorDB:
 
 
 def backup_db(db_path: Path, keep: int = 2) -> Path:
-    """Create a timestamped backup of a database file.
+    """Create a consistent, standalone, verified SQLite backup of a database file.
 
-    Keeps only the most recent `keep` backups (default 2) and deletes
-    older ones to prevent unbounded disk usage. The global DB can be
-    multi-GB, so even a handful of stale backups can fill a disk.
+    Uses SQLite's online backup API (``Connection.backup()``) with a read-only
+    source connection (``mode=ro``) so WAL-mode databases produce a self-contained
+    single-file backup without copying ``-wal`` or ``-shm`` sidecars.
 
-    Returns the path to the new backup.
+    Verifies the completed backup with ``PRAGMA quick_check`` (requiring exactly
+    ``ok``). If backup or verification fails, closes connections, removes the
+    incomplete destination file, preserves the original database, and skips
+    retention pruning.
+
+    Keeps only the most recent ``keep`` backups (default 2) and prunes older ones
+    only after the new backup has been verified.
     """
     from datetime import datetime
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_path = db_path.parent / f"{db_path.stem}.backup_{timestamp}{db_path.suffix}"
+    db_path = Path(db_path)
     paths.assert_path_in_sandbox(db_path.parent, "backup_dir")
     paths.assert_path_in_sandbox(db_path, "backup_source_db")
-    paths.assert_path_in_sandbox(backup_path, "backup_db")
-    shutil.copy2(db_path, backup_path)
-
     for suffix in ("-wal", "-shm"):
-        wal = db_path.parent / (db_path.name + suffix)
-        if wal.exists():
-            dest_sidecar = db_path.parent / (backup_path.name + suffix)
-            paths.assert_path_in_sandbox(wal, f"backup_source{suffix}")
-            paths.assert_path_in_sandbox(dest_sidecar, f"backup{suffix}")
-            shutil.copy2(wal, dest_sidecar)
+        sidecar = db_path.parent / (db_path.name + suffix)
+        if sidecar.exists() or sidecar.is_symlink():
+            paths.assert_path_in_sandbox(sidecar, f"backup_source{suffix}")
 
-    # Clean up old backups, keeping only the newest `keep`
+    if not db_path.exists():
+        raise FileNotFoundError(f"Database not found for backup: {db_path}")
+
+    # Generate a collision-resistant filename with microsecond precision + exclusive creation
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    backup_path: Optional[Path] = None
+    for attempt in range(100):
+        suffix_num = "" if attempt == 0 else f"_{attempt}"
+        candidate = (
+            db_path.parent
+            / f"{db_path.stem}.backup_{timestamp}{suffix_num}{db_path.suffix}"
+        )
+        paths.assert_path_in_sandbox(candidate, "backup_db")
+        try:
+            fd = os.open(str(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            backup_path = candidate
+            break
+        except FileExistsError:
+            continue
+
+    if backup_path is None:
+        raise RuntimeError(f"Could not allocate unique backup filename for {db_path}")
+
+    src_conn: Optional[sqlite3.Connection] = None
+    dst_conn: Optional[sqlite3.Connection] = None
+    verify_conn: Optional[sqlite3.Connection] = None
+    try:
+        src_uri = f"file:{quote(str(db_path.resolve()))}?mode=ro"
+        src_conn = sqlite3.connect(src_uri, uri=True, timeout=5.0)
+        dst_conn = sqlite3.connect(str(backup_path))
+        src_conn.backup(dst_conn)
+        # Switch the standalone backup out of WAL mode so it has no -wal/-shm sidecars
+        dst_conn.execute("PRAGMA journal_mode=DELETE")
+        dst_conn.close()
+        dst_conn = None
+        src_conn.close()
+        src_conn = None
+
+        verify_uri = f"file:{quote(str(backup_path.resolve()))}?mode=ro"
+        verify_conn = sqlite3.connect(verify_uri, uri=True)
+        check_rows = verify_conn.execute("PRAGMA quick_check").fetchall()
+        verify_conn.close()
+        verify_conn = None
+
+        if check_rows != [("ok",)]:
+            raise RuntimeError(
+                f"Backup verification failed for {backup_path.name}: {check_rows}"
+            )
+    except Exception:
+        for conn in (verify_conn, dst_conn, src_conn):
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        backup_path.unlink(missing_ok=True)
+        for suffix in ("-wal", "-shm"):
+            stray = backup_path.parent / (backup_path.name + suffix)
+            if stray.exists() and not stray.is_symlink():
+                stray.unlink(missing_ok=True)
+        raise
+
+    # Prune old backups ONLY after the new backup has been verified
     pattern = f"{db_path.stem}.backup_*{db_path.suffix}"
     old_backups = sorted(
         db_path.parent.glob(pattern),
