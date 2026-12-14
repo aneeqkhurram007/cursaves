@@ -289,6 +289,113 @@ Note: "Developer: Reload Window" is not sufficient -- it reloads the renderer bu
 - **Platform/version limitations:** Automatic storage path discovery currently supports standard macOS (`~/Library/Application Support/Cursor/User/`) and Linux (`~/.config/Cursor/User/`) locations; Windows native paths and non-standard/custom app data directories are not auto-discovered.
 - Snapshots are self-contained JSON -- even if import goes wrong, you always have the raw data and the backup.
 
+## Advanced Import, Sandbox Testing & Reliability Changes
+
+The following opt-in workflows and internal safety improvements were introduced to handle cross-machine sync edge cases (including WSL/Linux ↔ macOS and Cursor 3.0+ / Grok Build) without altering default `import`, `pull`, or `sync` behavior.
+
+### 1. Opt-in Authoritative Replacement (`--replace-existing`)
+
+- **Why it was introduced:** Normal `import`/`pull`/`sync` refuses diverged or ambiguous conversations to prevent data loss. When you intentionally want a specific snapshot (for example, an authoritative WSL export) to replace a diverged local copy on another machine, you need an explicit, atomic replacement path that leaves no stale records behind.
+- **Where & how to access:**
+  - CLI: `cursaves import --file <snapshot.json.gz> --project <path> --workspace <hash> --replace-existing`
+  - Code: `cursor_saves/cli.py` (`cmd_import`), `cursor_saves/importer.py` (`import_snapshot`), `cursor_saves/db.py` (`CursorDB.replace_composer_records`).
+- **What it does & accesses:**
+  - Runs inside a single SQLite transaction (`BEGIN ... COMMIT` / `ROLLBACK`) on `globalStorage/state.vscdb` (`cursorDiskKV`): deletes `composerData:{id}`, `bubbleId:{id}:*`, `checkpointId:{id}:*`, and `messageRequestContext:{id}:*` (with SQLite `LIKE` wildcard escaping for `_`, `%`, `\` in IDs), then upserts the snapshot's records.
+  - Preserves all shared `composer.content.*` and `agentKv:blob:*` blobs (and all unrelated conversations) untouched.
+  - Recalculates `composerData.workspaceIdentifier` for the destination workspace when present, and updates existing sidebar metadata in-place in `composer.composerHeaders` (Cursor 3.0+) or `allComposers` (Cursor 2.x).
+  - Backs up conflicting local transcripts to `<composerId>.txt.backup_<timestamp>` before atomically replacing them.
+  - Enforces the running-process safety check (`Cursor.app` and `Grok Build.app`) on `--file` imports unless `--force` or `--sandbox-root` is used.
+  - Converts matching `vscode-remote://` URIs and structured VS Code URI dicts to valid local `file://` URIs when targeting a local workspace (rather than emitting invalid hybrid URIs), while leaving embedded JSON strings, sibling paths, and opaque `conversationState` untouched.
+
+### 2. `composerConvHeaders` Cache Synchronization
+
+- **Why it was introduced:** Newer Cursor / Grok Build versions maintain a chunked header cache (`composerConvHeaders:{composerId}:{chunk}`, 256 entries per chunk) in `globalStorage/state.vscdb`. Importing new `bubbleId:{composerId}:*` records without updating this cache left newly imported bubbles invisible or stale in the UI.
+- **Where & how to access:**
+  - Runs automatically after Step 2 of `import_snapshot()` for both ordinary imports and `--replace-existing`.
+  - Code: `cursor_saves/importer.py` (`_sync_composer_conv_headers`, `_build_conv_header_from_bubble`), `cursor_saves/db.py` (`CursorDB.write_and_delete_batch`).
+- **What it does & accesses:**
+  - Reads existing `composerConvHeaders:{composerId}:*` chunks in `cursorDiskKV`, preserves every existing entry and all of its UI metadata (`grouping`, `contentHeightHint`, etc.) verbatim, and deduplicates by `bubbleId`.
+  - Conservatively generates entries only for missing `bubbleId`s (`bubbleId`, `type` defaulting to `2` only when absent, plus `serverBubbleId`, `createdAt`, `startedAtMs`, `completedAtMs` when present — never inventing derived UI metadata).
+  - Rebuilds chunks in groups of 256 preserving the existing zero-padded chunk width, atomically upserts updated chunks and deletes obsolete trailing chunks strictly for that conversation, and is idempotent on repeated imports.
+
+### 3. Isolated Sandbox Mode (`--sandbox-root`) & Read-Only Preflight (`--preflight`)
+
+- **Why it was introduced:** Testing imports or `--replace-existing` against disposable copies of real databases requires strict isolation so no code path can silently fall back to `Path.home()`, `~/Library/Application Support/Cursor`, `~/.config/Cursor`, or `~/.cursor/projects`.
+- **Where & how to access:**
+  - CLI:
+    - Read-only preflight: `cursaves import --sandbox-root <dir> --preflight --file <snapshot> --project <path> --workspace <hash>`
+    - Sandboxed import: `cursaves import --sandbox-root <dir> --file <snapshot> --project <path> --workspace <hash> [--replace-existing]`
+  - Code: `cursor_saves/paths.py` (`sandbox_context`, `assert_path_in_sandbox`, `resolve_workspace_in_storage`, hardened `list_all_workspaces`), `cursor_saves/importer.py` (`preflight_import`, `format_preflight_report`), `cursor_saves/cli.py` (`cmd_import`).
+- **What it does & accesses:**
+  - Redirects **all** storage and transcript paths strictly inside `<sandbox-root>/User/globalStorage`, `<sandbox-root>/User/workspaceStorage`, and `<sandbox-root>/.cursor/projects` with zero fallback to `Path.home()`.
+  - Enforces resolved-path containment and rejects symlink components beneath `<sandbox-root>` (including `User/`, `.cursor/`, `state.vscdb`, `-wal`/`-shm` sidecars, `workspace.json`, backups, and transcripts) before reads, writes, backups, or pruning.
+  - Fails closed if required sandbox databases or `workspace.json` are missing (never creates an unrelated workspace or empty DB).
+  - Explicitly rejects `--all --sandbox-root` (for both execution and `--preflight`) so sandboxed runs cannot touch `~/.cursaves/snapshots` or create workspaces.
+  - `--preflight` is strictly read-only: prints every resolved DB, workspace, backup, and transcript path plus conflict status without creating directories or modifying files.
+  - Does not require `--force` merely because Cursor / Grok Build is running when operating inside an isolated sandbox.
+
+### 4. Standalone Verified SQLite Backups (`backup_db()`) & Read-Only Temp Copies
+
+- **Why it was introduced:** Raw file copying (`shutil.copy2`) of WAL-mode SQLite databases alongside `-wal`/`-shm` files can produce inconsistent or torn backups.
+- **Where & how to access:**
+  - Called automatically before global and workspace DB writes during `import` / `pull`.
+  - Code: `cursor_saves/db.py` (`backup_db`, `CursorDB._ensure_read_copy`).
+- **What it does & accesses:**
+  - Opens the source DB read-only via SQLite URI (`mode=ro`, URL-encoded for spaces/`#`/`?`) and uses Python's SQLite online backup API (`Connection.backup()`).
+  - Switches the destination backup to `PRAGMA journal_mode=DELETE` (no `-wal`/`-shm` sidecars) and allocates collision-resistant microsecond filenames with `O_CREAT | O_EXCL`.
+  - Verifies the backup with `PRAGMA quick_check` (requiring exactly `ok`), removes incomplete files on failure without pruning older backups, enforces `keep >= 1`, and validates sandbox containment on all backup and cleanup paths.
+  - Read operations (`CursorDB._ensure_read_copy()`) copy the DB to a private `0700` temp directory (`/tmp/cursaves-*`), enforce `PRAGMA query_only = ON`, and clean up on `close()` or error.
+
+### 5. Read-Only Conflict & Payload Diagnostics (`cursor_saves.diagnostics`)
+
+- **Why it was introduced:** When default conflict detection refuses a `diverged` conversation, users need a privacy-safe way to inspect *why* shared bubble payloads differed (e.g., formatting-only JSON differences vs. real content divergence) without printing raw chat content or mutating databases.
+- **Where & how to access:**
+  - CLI: `python3 -m cursor_saves.diagnostics --target-project <path> --snapshot <snapshot.json.gz> [--composer-id <id>] [--top N]` (`--snapshot` is repeatable; `--global-db` overrides the global DB path)
+  - Code: `cursor_saves/diagnostics.py`, `cursor_saves/importer.py` (`_check_conflict_detailed`, `format_conflict_diagnostics`).
+- **What it does & accesses:**
+  - Reads the snapshot and a temporary read-only copy of `globalStorage/state.vscdb` only; performs recursive JSON structural diffs (including embedded JSON strings in `toolFormerData.params` and `rawArgs`) and reports field-level diff categories without exposing message text.
+
+## Summary of Recent Changes and Why They Were Needed
+
+This section summarizes the work on the `fix/grok-build-sync-compatibility` branch, the problems each change solves, and how the changes were verified.
+
+### The problems
+
+1. **Cursor 3.0 / Grok Build storage changes.** Chat-to-workspace mapping moved from per-workspace `allComposers` lists into the global `composer.composerHeaders` index, and newer clients store conversation history as `bubbleId:*` rows instead of `fullConversationHeadersOnly`. Imports written only in the old layout were invisible or incomplete in the newer UI.
+2. **Stale UI header cache.** After new bubbles were imported, the chunked `composerConvHeaders:{composerId}:{chunk}` cache still described the old conversation. The UI could miss messages even though the bubble rows were present.
+3. **Cross-machine migration conflicts.** Moving an authoritative conversation from one machine to another (for example WSL/Linux to macOS) often hit `diverged` or ambiguous local copies. The default import correctly refuses to overwrite them, but there was no clean, explicit way to replace them.
+4. **Workspace-specific URIs.** Conversation metadata contained `vscode-remote://` URIs and structured URI dicts from the source machine. Copied verbatim, they pointed at the wrong authority on the destination, so local workspaces needed them rewritten to valid `file://` URIs (and remote workspaces to the destination authority).
+5. **Unsafe testing against real data.** Testing import logic meant pointing code at real Cursor / Grok Build databases and `~/.cursor` transcripts. A single fallback to `Path.home()` could corrupt a user's real chat history, so an isolated, verifiable test path was needed.
+6. **Unreliable backups.** Copying WAL-mode SQLite databases with `shutil.copy2()` plus their `-wal`/`-shm` sidecars is not atomic and can yield torn backups, which undermines the rollback promise of the import process.
+7. **Opaque conflict refusals.** When a conversation was refused as diverged, users could not tell whether the difference was formatting-only or real content, and inspecting it risked exposing private chat text.
+
+### What was changed (mapped to the problems above)
+
+| Change | Problem addressed | Key entry points |
+|---|---|---|
+| `--replace-existing` authoritative replacement | 3, 4 | `cli.py`, `importer.py`, `db.py` (`replace_composer_records`) |
+| `composerConvHeaders` cache sync | 1, 2 | `importer.py` (`_sync_composer_conv_headers`), `db.py` (`write_and_delete_batch`) |
+| `--sandbox-root` isolation and `--preflight` | 5 | `paths.py` (`sandbox_context`, `resolve_workspace_in_storage`), `importer.py` (`preflight_import`) |
+| `backup_db()` SQLite online backups | 6 | `db.py` (`backup_db`, `_ensure_read_copy`) |
+| Read-only diagnostics | 7 | `diagnostics.py`, `importer.py` (`_check_conflict_detailed`) |
+| Running-process check (`Cursor.app` / `Grok Build.app`) | Prevents writes while the app holds the DB open | `importer.py` (`is_cursor_running`) |
+
+Earlier compatibility work also touched `content.py`, `export.py`, `interactive.py`, and `docs/how-cursor-stores-chats.md` to handle the newer storage layout.
+
+### Design principles that stayed constant
+
+- Default `import`, `pull`, and `sync` behavior is unchanged: conflicts still refuse and local data is never overwritten silently.
+- Every new write path is opt-in, transactional (`BEGIN` / `COMMIT` / `ROLLBACK`), and backed up first.
+- Sandbox and preflight modes never fall back to real user locations and fail closed when required files are missing.
+
+### Verification
+
+The test suite (`tests/test_cursaves.py`, 59 tests) covers the replacement workflow, sandbox containment and symlink rejection, preflight read-only behavior, backup integrity, and header cache synchronization. Run it with:
+
+```bash
+python3 -m unittest discover -s tests && python3 -m compileall -q cursor_saves tests
+```
+
 ## Privacy Warning
 
 Snapshot files contain your **full conversation data**: your prompts, AI responses, file paths from your machine, your machine's hostname, and timestamps.
@@ -401,7 +508,8 @@ The daemon handles checkpoint + git push/pull automatically. When you switch mac
 ~/.local/bin/cursaves          # Global CLI tool (installed via uv)
 
 cursaves/                      # Source repo (this repo, public)
-  cursor_saves/                # Python package
+  cursor_saves/                # Python package (cli, db, paths, content, export, importer, diagnostics)
+  tests/                       # Unit & regression test suite (tests/test_cursaves.py)
   docs/
   pyproject.toml
   LICENSE
