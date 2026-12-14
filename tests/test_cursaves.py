@@ -1090,6 +1090,162 @@ class TestBubblePayloadDiagnostics(unittest.TestCase):
             self.assertIn("$.metadata.version", out.getvalue())
             self.assertNotIn("LOCAL_SECRET_TEXT", out.getvalue())
 
+    def test_embedded_json_string_diagnostics_params_and_raw_args(self):
+        """Test JSON formatting-only, key ordering, missing props, scalar diffs, arrays, and non-JSON strings."""
+        cid = "ffffffff-ffff-ffff-ffff-fffffffffff2"
+        src_path = "/home/ubuntu/Projects/demo"
+        tgt_path = "/Users/dev/Projects/demo"
+
+        local_bubbles = {
+            # 1. formatting_only in params, key_ordering_only in rawArgs
+            "b01": {
+                "toolFormerData": {
+                    "params": '{"a": 1, "b": "SECRET_FMT"}',
+                    "rawArgs": '{"first": 1, "second": "SECRET_ORDER"}',
+                }
+            },
+            # 2. missing/additional property in params, scalar diff in rawArgs
+            "b02": {
+                "toolFormerData": {
+                    "params": '{"path": "SECRET_PATH_A", "extraLocal": true}',
+                    "rawArgs": '{"target_file": "/Users/dev/Projects/demo/a.py"}',
+                }
+            },
+            # 3. array ordering-only in params, array contents diff in rawArgs
+            "b03": {
+                "toolFormerData": {
+                    "params": '{"items": [1, 2, 3]}',
+                    "rawArgs": '{"args": ["SECRET_ARG_1", "SECRET_ARG_2"]}',
+                }
+            },
+            # 4. non-JSON whitespace/line-ending difference in params, non-JSON genuine diff in rawArgs
+            "b04": {
+                "toolFormerData": {
+                    "params": "SECRET_RAW_LINE1\r\nSECRET_RAW_LINE2",
+                    "rawArgs": "  SECRET_TRIM_ONLY  ",
+                }
+            },
+            # 5 & 6. extra bubbles to verify 5-sample cap
+            "b05": {
+                "toolFormerData": {
+                    "params": '{"k": "SECRET_V1"}',
+                    "rawArgs": "not json local",
+                }
+            },
+            "b06": {
+                "toolFormerData": {
+                    "params": '{"k": "SECRET_V2"}',
+                    "rawArgs": "still not json local",
+                }
+            },
+        }
+        inc_bubbles = {
+            "b01": {
+                "toolFormerData": {
+                    "params": '{"a":1,"b":"SECRET_FMT"}',
+                    "rawArgs": '{"second":"SECRET_ORDER","first":1}',
+                }
+            },
+            "b02": {
+                "toolFormerData": {
+                    "params": '{"path": "SECRET_PATH_A", "extraIncoming": 42}',
+                    "rawArgs": '{"target_file": "/home/ubuntu/Projects/demo/a.py"}',
+                }
+            },
+            "b03": {
+                "toolFormerData": {
+                    "params": '{"items": [3, 1, 2]}',
+                    "rawArgs": '{"args": ["SECRET_ARG_1", "SECRET_ARG_3", "SECRET_ARG_4"]}',
+                }
+            },
+            "b04": {
+                "toolFormerData": {
+                    "params": "SECRET_RAW_LINE1\nSECRET_RAW_LINE2",
+                    "rawArgs": "SECRET_TRIM_ONLY",
+                }
+            },
+            "b05": {
+                "toolFormerData": {
+                    "params": '{"k": "SECRET_V1_DIFF"}',
+                    "rawArgs": "not json incoming different",
+                }
+            },
+            "b06": {
+                "toolFormerData": {
+                    "params": '{"k": "SECRET_V2_DIFF"}',
+                    "rawArgs": "still not json incoming diff",
+                }
+            },
+        }
+
+        with TempCursorEnv() as env:
+            items = [
+                (f"composerData:{cid}", json.dumps({"composerId": cid, "name": "Tool Args Chat", "fullConversationHeadersOnly": []})),
+            ] + [
+                (f"bubbleId:{cid}:{bid}", json.dumps(bval, separators=(",", ":")))
+                for bid, bval in local_bubbles.items()
+            ]
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_batch(items)
+
+            snap = _base_snapshot(
+                composer_id=cid,
+                name="Tool Args Chat",
+                headers=[],
+                bubbles=inc_bubbles,
+                source_path=src_path,
+            )
+            snap_path = env.write_snapshot(snap, f"{cid}.json.gz")
+            report = diagnostics.diagnose_snapshot_bubble_payloads(
+                snap_path, target_project_path=tgt_path, global_db_path=env.global_db
+            )
+
+            params_rep = report.json_string_field_reports["$.toolFormerData.params"]
+            raw_rep = report.json_string_field_reports["$.toolFormerData.rawArgs"]
+
+            # params breakdown
+            self.assertEqual(params_rep.total_mismatched_strings, 6)
+            self.assertEqual(params_rep.both_valid_json, 5)
+            self.assertEqual(params_rep.non_json_count, 1)
+            self.assertEqual(params_rep.formatting_only, 1)
+            self.assertEqual(params_rep.key_ordering_only, 0)
+            self.assertEqual(params_rep.missing_or_additional_properties, 1)
+            self.assertEqual(params_rep.different_array_contents_or_ordering, 1)
+            self.assertEqual(params_rep.array_ordering_only, 1)
+            self.assertEqual(params_rep.different_scalar_values, 3)  # b03 array elems + b05 + b06
+            self.assertEqual(params_rep.non_json_equal_after_line_ending_norm, 1)
+            self.assertEqual(params_rep.non_json_equal_after_whitespace_norm, 1)
+            self.assertEqual(len(params_rep.samples), 5)  # capped at 5
+
+            # rawArgs breakdown
+            self.assertEqual(raw_rep.total_mismatched_strings, 6)
+            self.assertEqual(raw_rep.both_valid_json, 3)
+            self.assertEqual(raw_rep.non_json_count, 3)
+            self.assertEqual(raw_rep.key_ordering_only, 1)
+            self.assertEqual(raw_rep.formatting_only, 0)
+            self.assertEqual(raw_rep.different_scalar_values, 2)  # b02 + b03
+            self.assertEqual(raw_rep.different_array_contents_or_ordering, 1)
+            self.assertEqual(raw_rep.array_ordering_only, 0)
+            self.assertEqual(raw_rep.non_json_equal_after_trim, 1)
+            self.assertIn("$.target_file", raw_rep.nested_path_stats)
+            self.assertEqual(len(raw_rep.samples), 5)  # capped at 5
+
+            # Privacy: formatted report must NEVER contain any secret values
+            formatted = diagnostics.format_diagnostic_report(report)
+            self.assertIn("$.toolFormerData.params", formatted)
+            self.assertIn("$.toolFormerData.rawArgs", formatted)
+            self.assertIn("$.target_file", formatted)
+            for secret in (
+                "SECRET_FMT",
+                "SECRET_ORDER",
+                "SECRET_PATH_A",
+                "SECRET_ARG_1",
+                "SECRET_RAW_LINE1",
+                "SECRET_TRIM_ONLY",
+                "SECRET_V1",
+            ):
+                self.assertNotIn(secret, formatted)
+
 
 if __name__ == "__main__":
     unittest.main()

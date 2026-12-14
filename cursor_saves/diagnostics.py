@@ -12,6 +12,7 @@ bubble IDs are reported.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -25,6 +26,11 @@ from . import content, db, importer, paths
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MAX_SAMPLE_BUBBLES = 5
 UBIQUITOUS_THRESHOLD = 0.80
+
+INSPECTED_JSON_STRING_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("$.toolFormerData.params", ("toolFormerData", "params")),
+    ("$.toolFormerData.rawArgs", ("toolFormerData", "rawArgs")),
+)
 
 
 def classify_json_type(value: Any) -> str:
@@ -182,6 +188,268 @@ class BubbleSample:
     sample_diffs: tuple[FieldDiff, ...]
 
 
+@dataclass(frozen=True)
+class JsonStringFieldSample:
+    """Privacy-safe sample for one mismatched JSON-string field (no content/values)."""
+
+    bubble_id: str
+    parsed_as_json: bool
+    categories: tuple[str, ...]
+    nested_paths: tuple[str, ...] = ()
+    local_length: Optional[int] = None
+    incoming_length: Optional[int] = None
+    equal_after_whitespace_norm: Optional[bool] = None
+    equal_after_line_ending_norm: Optional[bool] = None
+    equal_after_trim: Optional[bool] = None
+
+
+@dataclass
+class JsonStringFieldReport:
+    """Aggregated diagnostics for a single string field (e.g. params or rawArgs)."""
+
+    field_path: str
+    total_mismatched_strings: int = 0
+    both_valid_json: int = 0
+    non_json_count: int = 0
+    local_invalid_json: int = 0
+    incoming_invalid_json: int = 0
+
+    # Categories for valid JSON pairs
+    formatting_only: int = 0
+    key_ordering_only: int = 0
+    missing_or_additional_properties: int = 0
+    different_scalar_values: int = 0
+    different_array_contents_or_ordering: int = 0
+    array_ordering_only: int = 0
+    type_mismatches: int = 0
+
+    # Nested path frequencies for valid JSON pairs
+    nested_path_stats: dict[str, PathDiffStats] = field(default_factory=dict)
+
+    # Safe metadata for non-JSON string pairs
+    non_json_same_length: int = 0
+    non_json_local_len_min: Optional[int] = None
+    non_json_local_len_max: Optional[int] = None
+    non_json_incoming_len_min: Optional[int] = None
+    non_json_incoming_len_max: Optional[int] = None
+    non_json_equal_after_whitespace_norm: int = 0
+    non_json_equal_after_line_ending_norm: int = 0
+    non_json_equal_after_trim: int = 0
+
+    # Up to MAX_SAMPLE_BUBBLES examples
+    samples: list[JsonStringFieldSample] = field(default_factory=list)
+
+
+def _get_nested_dict_value(obj: Any, keys: tuple[str, ...]) -> tuple[bool, Any]:
+    cur = obj
+    for k in keys:
+        if not isinstance(cur, dict) or k not in cur:
+            return False, None
+        cur = cur[k]
+    return True, cur
+
+
+def _dict_key_orders_equal(a: Any, b: Any) -> bool:
+    """Return True if all nested dicts have identical key insertion order."""
+    if classify_json_type(a) != classify_json_type(b):
+        return False
+    if isinstance(a, dict):
+        if list(a.keys()) != list(b.keys()):
+            return False
+        return all(_dict_key_orders_equal(a[k], b[k]) for k in a.keys())
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return False
+        return all(_dict_key_orders_equal(x, y) for x, y in zip(a, b))
+    return True
+
+
+def _has_array_ordering_only_diff(a: Any, b: Any) -> bool:
+    """Return True if any differing array pair has the same multiset of elements."""
+    if classify_json_type(a) != classify_json_type(b):
+        return False
+    if isinstance(a, dict):
+        for k in set(a.keys()) & set(b.keys()):
+            if _has_array_ordering_only_diff(a[k], b[k]):
+                return True
+        return False
+    if isinstance(a, list):
+        if a != b and len(a) == len(b):
+            a_hashes = Counter(content.canonical_json_hash(x) for x in a)
+            b_hashes = Counter(content.canonical_json_hash(x) for x in b)
+            if a_hashes == b_hashes:
+                return True
+        for x, y in zip(a, b):
+            if _has_array_ordering_only_diff(x, y):
+                return True
+    return False
+
+
+def analyze_json_string_pair(
+    local_str: str,
+    incoming_str: str,
+    bubble_id: str,
+    report: JsonStringFieldReport,
+) -> None:
+    """Analyze one mismatched string pair (e.g. params or rawArgs) and update report.
+
+    Strictly privacy-safe: never stores or prints raw string content or values.
+    """
+    report.total_mismatched_strings += 1
+
+    local_ok = True
+    incoming_ok = True
+    local_parsed: Any = None
+    incoming_parsed: Any = None
+
+    try:
+        local_parsed = json.loads(local_str)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        local_ok = False
+        report.local_invalid_json += 1
+
+    try:
+        incoming_parsed = json.loads(incoming_str)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        incoming_ok = False
+        report.incoming_invalid_json += 1
+
+    if local_ok and incoming_ok:
+        report.both_valid_json += 1
+        categories: list[str] = []
+
+        if local_parsed == incoming_parsed and classify_json_type(local_parsed) == classify_json_type(incoming_parsed):
+            if _dict_key_orders_equal(local_parsed, incoming_parsed):
+                report.formatting_only += 1
+                categories.append("formatting_only")
+            else:
+                report.key_ordering_only += 1
+                categories.append("key_ordering_only")
+            if len(report.samples) < MAX_SAMPLE_BUBBLES:
+                report.samples.append(
+                    JsonStringFieldSample(
+                        bubble_id=bubble_id,
+                        parsed_as_json=True,
+                        categories=tuple(categories),
+                    )
+                )
+            return
+
+        nested_diffs = diff_json_structures(local_parsed, incoming_parsed, path="$")
+        seen_paths: set[str] = set()
+        has_missing_or_extra_prop = False
+        has_scalar_diff = False
+        has_array_diff = False
+        has_type_mismatch = False
+
+        for d in nested_diffs:
+            st = report.nested_path_stats.get(d.path)
+            if st is None:
+                st = PathDiffStats(path=d.path)
+                report.nested_path_stats[d.path] = st
+            if d.path not in seen_paths:
+                st.bubble_count += 1
+                seen_paths.add(d.path)
+
+            if d.kind == "missing_on_local":
+                st.missing_on_local += 1
+                if d.path.endswith("]"):
+                    has_array_diff = True
+                else:
+                    has_missing_or_extra_prop = True
+            elif d.kind == "missing_on_incoming":
+                st.missing_on_incoming += 1
+                if d.path.endswith("]"):
+                    has_array_diff = True
+                else:
+                    has_missing_or_extra_prop = True
+            elif d.kind == "type_mismatch":
+                st.type_mismatch += 1
+                has_type_mismatch = True
+                if "[" in d.path:
+                    has_array_diff = True
+            elif d.kind == "scalar_mismatch":
+                st.scalar_mismatch += 1
+                has_scalar_diff = True
+                if "[" in d.path:
+                    has_array_diff = True
+            st.type_pairs[(d.local_type, d.incoming_type)] += 1
+
+        if has_missing_or_extra_prop:
+            report.missing_or_additional_properties += 1
+            categories.append("missing_or_additional_properties")
+        if has_scalar_diff:
+            report.different_scalar_values += 1
+            categories.append("different_scalar_values")
+        if has_array_diff:
+            report.different_array_contents_or_ordering += 1
+            if _has_array_ordering_only_diff(local_parsed, incoming_parsed):
+                report.array_ordering_only += 1
+                categories.append("different_array_ordering")
+            else:
+                categories.append("different_array_contents_or_ordering")
+        if has_type_mismatch:
+            report.type_mismatches += 1
+            categories.append("type_mismatch")
+
+        if len(report.samples) < MAX_SAMPLE_BUBBLES:
+            report.samples.append(
+                JsonStringFieldSample(
+                    bubble_id=bubble_id,
+                    parsed_as_json=True,
+                    categories=tuple(categories),
+                    nested_paths=tuple(sorted(seen_paths)[:10]),
+                )
+            )
+        return
+
+    # Non-JSON string pair: safe metadata only
+    report.non_json_count += 1
+    l_len = len(local_str)
+    i_len = len(incoming_str)
+    if l_len == i_len:
+        report.non_json_same_length += 1
+    report.non_json_local_len_min = l_len if report.non_json_local_len_min is None else min(report.non_json_local_len_min, l_len)
+    report.non_json_local_len_max = l_len if report.non_json_local_len_max is None else max(report.non_json_local_len_max, l_len)
+    report.non_json_incoming_len_min = i_len if report.non_json_incoming_len_min is None else min(report.non_json_incoming_len_min, i_len)
+    report.non_json_incoming_len_max = i_len if report.non_json_incoming_len_max is None else max(report.non_json_incoming_len_max, i_len)
+
+    eq_ws = re.sub(r"\s+", " ", local_str).strip() == re.sub(r"\s+", " ", incoming_str).strip()
+    eq_eol = (
+        local_str.replace("\r\n", "\n").replace("\r", "\n")
+        == incoming_str.replace("\r\n", "\n").replace("\r", "\n")
+    )
+    eq_trim = local_str.strip() == incoming_str.strip()
+
+    if eq_ws:
+        report.non_json_equal_after_whitespace_norm += 1
+    if eq_eol:
+        report.non_json_equal_after_line_ending_norm += 1
+    if eq_trim:
+        report.non_json_equal_after_trim += 1
+
+    if len(report.samples) < MAX_SAMPLE_BUBBLES:
+        cats = ["non_json_string"]
+        if eq_trim:
+            cats.append("equal_after_trim")
+        elif eq_eol:
+            cats.append("equal_after_line_ending_norm")
+        elif eq_ws:
+            cats.append("equal_after_whitespace_norm")
+        report.samples.append(
+            JsonStringFieldSample(
+                bubble_id=bubble_id,
+                parsed_as_json=False,
+                categories=tuple(cats),
+                local_length=l_len,
+                incoming_length=i_len,
+                equal_after_whitespace_norm=eq_ws,
+                equal_after_line_ending_norm=eq_eol,
+                equal_after_trim=eq_trim,
+            )
+        )
+
+
 @dataclass
 class BubblePayloadDiagnosticReport:
     """Aggregated read-only diagnostic report for one conversation."""
@@ -202,6 +470,7 @@ class BubblePayloadDiagnosticReport:
     rewrite_path_counts: dict[str, int]
     rewrite_overlap_paths: dict[str, int]
     sample_bubbles: list[BubbleSample]
+    json_string_field_reports: dict[str, JsonStringFieldReport] = field(default_factory=dict)
 
 
 def diagnose_snapshot_bubble_payloads(
@@ -250,6 +519,10 @@ def diagnose_snapshot_bubble_payloads(
     mismatched_bubbles = 0
     matches_raw_incoming_count = 0
     sample_bubbles: list[BubbleSample] = []
+    json_string_field_reports: dict[str, JsonStringFieldReport] = {
+        field_path: JsonStringFieldReport(field_path=field_path)
+        for field_path, _ in INSPECTED_JSON_STRING_FIELDS
+    }
 
     incoming_bubble_ids = set(rewritten_bubbles.keys())
 
@@ -272,6 +545,24 @@ def diagnose_snapshot_bubble_payloads(
                     raw_bubbles[bid]
                 ):
                     matches_raw_incoming_count += 1
+
+                # Inspect configured JSON-encoded string fields (params, rawArgs)
+                for field_path, key_tuple in INSPECTED_JSON_STRING_FIELDS:
+                    has_l, l_val = _get_nested_dict_value(local_b, key_tuple)
+                    has_i, i_val = _get_nested_dict_value(rew_b, key_tuple)
+                    if (
+                        has_l
+                        and has_i
+                        and isinstance(l_val, str)
+                        and isinstance(i_val, str)
+                        and l_val != i_val
+                    ):
+                        analyze_json_string_pair(
+                            l_val,
+                            i_val,
+                            bid,
+                            json_string_field_reports[field_path],
+                        )
 
                 diffs = diff_json_structures(local_b, rew_b)
                 seen_paths_in_bubble: set[str] = set()
@@ -341,6 +632,7 @@ def diagnose_snapshot_bubble_payloads(
         rewrite_path_counts=dict(rewrite_path_counts),
         rewrite_overlap_paths=rewrite_overlap_paths,
         sample_bubbles=sample_bubbles,
+        json_string_field_reports=json_string_field_reports,
     )
 
 
@@ -448,6 +740,93 @@ def format_diagnostic_report(
             )
             more = f" (+{sample.diff_count - len(sample.sample_diffs)} more)" if sample.diff_count > len(sample.sample_diffs) else ""
             lines.append(f"    - {sample.bubble_id} ({sample.diff_count} diff(s)): {diff_summary}{more}")
+
+    # Detailed JSON-string field reports (params, rawArgs)
+    for field_path, _ in INSPECTED_JSON_STRING_FIELDS:
+        frep = report.json_string_field_reports.get(field_path)
+        if frep is None or frep.total_mismatched_strings == 0:
+            continue
+
+        total = frep.total_mismatched_strings
+        pct_of_mismatched = 100.0 * total / report.mismatched_bubbles
+
+        def _pct(n: int) -> str:
+            return f"{(100.0 * n / total):5.1f}%"
+
+        lines.append(
+            f"\n  ─── Embedded JSON-string analysis: {field_path} "
+            f"({total}/{report.mismatched_bubbles} mismatched bubbles, {pct_of_mismatched:.1f}%) ───"
+        )
+        lines.append(
+            f"    Valid JSON on both sides:           {frep.both_valid_json:>6} ({_pct(frep.both_valid_json)})"
+        )
+        lines.append(
+            f"    Non-JSON on at least one side:      {frep.non_json_count:>6} ({_pct(frep.non_json_count)}) "
+            f"[local_invalid={frep.local_invalid_json}, incoming_invalid={frep.incoming_invalid_json}]"
+        )
+
+        if frep.both_valid_json > 0:
+            lines.append("    JSON difference breakdown (out of mismatched string pairs):")
+            lines.append(f"      - formatting_only:                {frep.formatting_only:>6} ({_pct(frep.formatting_only)})")
+            lines.append(f"      - key_ordering_only:              {frep.key_ordering_only:>6} ({_pct(frep.key_ordering_only)})")
+            lines.append(f"      - missing_or_additional_props:    {frep.missing_or_additional_properties:>6} ({_pct(frep.missing_or_additional_properties)})")
+            lines.append(f"      - different_scalar_values:        {frep.different_scalar_values:>6} ({_pct(frep.different_scalar_values)})")
+            lines.append(
+                f"      - different_array_contents/order: {frep.different_array_contents_or_ordering:>6} "
+                f"({_pct(frep.different_array_contents_or_ordering)}) [ordering_only={frep.array_ordering_only}]"
+            )
+            lines.append(f"      - type_mismatches:                {frep.type_mismatches:>6} ({_pct(frep.type_mismatches)})")
+
+            if frep.nested_path_stats:
+                nested_sorted = sorted(
+                    frep.nested_path_stats.keys(),
+                    key=lambda p: (-frep.nested_path_stats[p].bubble_count, p),
+                )
+                lines.append(f"    Top differing nested JSON paths inside {field_path} (up to {top_n}):")
+                lines.append(
+                    f"      {'Nested Path':<40} {'Bubbles':>7} {'%':>6}  "
+                    f"{'MissLoc':>7} {'MissInc':>7} {'Type':>5} {'Scalar':>6}  Types"
+                )
+                lines.append("      " + "-" * 108)
+                for np in nested_sorted[:top_n]:
+                    nst = frep.nested_path_stats[np]
+                    npct = 100.0 * nst.bubble_count / total
+                    disp_np = np if len(np) <= 40 else "..." + np[-37:]
+                    lines.append(
+                        f"      {disp_np:<40} {nst.bubble_count:>7} {npct:>5.1f}%  "
+                        f"{nst.missing_on_local:>7} {nst.missing_on_incoming:>7} "
+                        f"{nst.type_mismatch:>5} {nst.scalar_mismatch:>6}  "
+                        f"{_format_type_pairs(nst.type_pairs)}"
+                    )
+
+        if frep.non_json_count > 0:
+            lines.append("    Non-JSON string safe metadata:")
+            lines.append(
+                f"      - lengths: local=[{frep.non_json_local_len_min}..{frep.non_json_local_len_max}], "
+                f"incoming=[{frep.non_json_incoming_len_min}..{frep.non_json_incoming_len_max}], "
+                f"same_length={frep.non_json_same_length}"
+            )
+            lines.append(
+                f"      - equal after normalization: whitespace={frep.non_json_equal_after_whitespace_norm}, "
+                f"line_endings={frep.non_json_equal_after_line_ending_norm}, "
+                f"trim={frep.non_json_equal_after_trim}"
+            )
+
+        if frep.samples:
+            lines.append(
+                f"    Sample bubble IDs for {field_path} (showing {len(frep.samples)} of {total}; no content printed):"
+            )
+            for s in frep.samples:
+                cats = ", ".join(s.categories)
+                if s.parsed_as_json:
+                    np_str = f" | paths: {', '.join(s.nested_paths)}" if s.nested_paths else ""
+                    lines.append(f"      - {s.bubble_id}: [{cats}]{np_str}")
+                else:
+                    lines.append(
+                        f"      - {s.bubble_id}: [{cats}] len=({s.local_length} vs {s.incoming_length}), "
+                        f"ws_eq={s.equal_after_whitespace_norm}, eol_eq={s.equal_after_line_ending_norm}, "
+                        f"trim_eq={s.equal_after_trim}"
+                    )
 
     return "\n".join(lines)
 
