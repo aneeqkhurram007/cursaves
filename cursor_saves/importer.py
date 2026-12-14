@@ -5,11 +5,13 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote, unquote
 
-from . import db, paths
+from . import content, db, paths
 
 
 def _get_shard_paths(base_path: Path) -> list[Path]:
@@ -60,41 +62,54 @@ def list_snapshot_files(directory: Path) -> list[Path]:
 def read_snapshot_meta(snapshot_path: Path) -> dict:
     """Read snapshot metadata from the sidecar .meta.json file.
 
-    Falls back to reading the full snapshot if no sidecar exists.
-    Returns a dict with: composerId, name, messageCount, exportedAt,
-    sourceMachine, sourceProjectPath, projectIdentifier.
+    Falls back to reading the full snapshot if no sidecar exists, or if an
+    older sidecar lacks ``bubbleCount`` and reports ``messageCount == 0``
+    (which happens for bubble-only snapshots exported by older versions).
+
+    Returns a dict with: composerId, name, messageCount, bubbleCount,
+    headerCount, hasConversationContent, exportedAt, sourceMachine,
+    sourceProjectPath, projectIdentifier.
     """
     # Try sidecar first (instant)
     stem = snapshot_path.stem
     if stem.endswith(".json"):
         stem = stem[:-5]
     meta_path = snapshot_path.parent / f"{stem}.meta.json"
+    sidecar_meta: Optional[dict] = None
     if meta_path.exists():
         try:
-            return json.loads(meta_path.read_text())
+            loaded = json.loads(meta_path.read_text())
+            if isinstance(loaded, dict):
+                sidecar_meta = loaded
         except (json.JSONDecodeError, OSError):
             pass
 
-    # Fallback: read full snapshot (slow for large files)
+    # Use sidecar directly when it has explicit new fields, or is a legacy
+    # sidecar with a non-zero messageCount. Recompute when an old sidecar
+    # reports 0 messages without bubbleCount (might be a bubble-only chat).
+    if sidecar_meta is not None:
+        has_new_fields = "bubbleCount" in sidecar_meta
+        legacy_count = sidecar_meta.get("messageCount", 0)
+        if has_new_fields or (isinstance(legacy_count, int) and legacy_count > 0):
+            return sidecar_meta
+
+    # Fallback: read full snapshot (recomputes accurate bubble/header counts)
     try:
         data = read_snapshot_file(snapshot_path)
-        cd = data.get("composerData", {})
-        return {
-            "composerId": data.get("composerId"),
-            "name": cd.get("name"),
-            "messageCount": len(cd.get("fullConversationHeadersOnly", [])),
-            "exportedAt": data.get("exportedAt"),
-            "sourceMachine": data.get("sourceMachine"),
-            "sourceHost": data.get("sourceHost"),
-            "sourceProjectPath": data.get("sourceProjectPath"),
-            "projectIdentifier": data.get("projectIdentifier"),
-            "version": data.get("version"),
-        }
+        meta = content.build_snapshot_metadata(data)
+        if sidecar_meta and sidecar_meta.get("shardCount") is not None:
+            meta["shardCount"] = sidecar_meta["shardCount"]
+        return meta
     except Exception:
+        if sidecar_meta is not None:
+            return sidecar_meta
         return {
             "composerId": stem,
             "name": None,
             "messageCount": 0,
+            "bubbleCount": 0,
+            "headerCount": 0,
+            "hasConversationContent": False,
             "exportedAt": None,
             "sourceMachine": None,
             "sourceProjectPath": None,
@@ -130,18 +145,119 @@ def is_cursor_running() -> bool:
 _SKIP_REWRITE_KEYS = frozenset({"conversationState"})
 
 
-def rewrite_paths(data: Any, old_prefix: str, new_prefix: str) -> Any:
-    """Recursively rewrite absolute paths in conversation data.
+def _is_windows_drive_path(path: str) -> bool:
+    """Return True if path starts with a Windows drive prefix like 'C:\\' or 'C:/'."""
+    return len(path) >= 2 and path[0].isalpha() and path[1] == ":"
 
-    Replaces old_prefix with new_prefix in all string values that
-    look like file paths.  Skips binary/encoded fields like
-    ``conversationState`` (base64-encoded protobuf) that should
-    never be modified.
+
+def _strip_trailing_separators(path: str) -> str:
+    """Strip trailing / or \\ unless path is a filesystem root."""
+    if not path:
+        return ""
+    if path in ("/", "\\"):
+        return path
+    if _is_windows_drive_path(path) and len(path) <= 3:
+        return path
+    return path.rstrip("/\\")
+
+
+def _rewrite_path_string(value: str, old_prefix: str, new_prefix: str) -> str:
+    """Boundary-aware explicit path rewriting for a single string value.
+
+    Only rewrites strings that represent an exact project path, a subpath
+    beneath the project path, or a ``file://`` / ``vscode-remote://`` URI
+    rooted at the project path. Does not rewrite arbitrary prose or sibling
+    directories (e.g., ``/Users/a/app`` will not match ``/Users/a/app-v2``).
+    """
+    old_clean = _strip_trailing_separators(old_prefix)
+    new_clean = _strip_trailing_separators(new_prefix)
+    if not old_clean or not new_clean or old_clean == new_clean:
+        return value
+
+    old_posix = old_clean.replace("\\", "/")
+    old_win = old_clean.replace("/", "\\")
+    new_posix = new_clean.replace("\\", "/")
+    target_sep = "\\" if (_is_windows_drive_path(new_clean) and "\\" in new_clean) else "/"
+
+    # 1. file:// URI
+    if value.startswith("file://"):
+        raw_rest = value[len("file://"):]
+        had_encoded_spaces = "%20" in raw_rest
+        decoded_rest = unquote(raw_rest)
+
+        # Windows file URIs look like file:///C:/Users/... -> decoded_rest starts with /C:/...
+        candidate = decoded_rest
+        if _is_windows_drive_path(old_posix) and candidate.startswith("/") and _is_windows_drive_path(candidate[1:]):
+            candidate = candidate[1:]
+
+        matched_rel: Optional[str] = None
+        if candidate == old_posix:
+            matched_rel = ""
+        elif candidate.startswith(old_posix + "/"):
+            matched_rel = candidate[len(old_posix) + 1:]
+
+        if matched_rel is not None:
+            if _is_windows_drive_path(new_posix):
+                rebuilt = "/" + new_posix + (f"/{matched_rel}" if matched_rel else "")
+            else:
+                rebuilt = new_posix + (f"/{matched_rel}" if matched_rel else "")
+            if had_encoded_spaces:
+                rebuilt = quote(rebuilt, safe="/:")
+            return "file://" + rebuilt
+        return value
+
+    # 2. vscode-remote:// URI (e.g., vscode-remote://wsl%2Bubuntu/home/user/proj/a.py)
+    if value.startswith("vscode-remote://"):
+        parts = value.split("/", 3)
+        if len(parts) < 4:
+            return value
+        authority = parts[2]
+        remote_path = "/" + parts[3]
+        decoded_remote = unquote(remote_path)
+        had_encoded_spaces = "%20" in remote_path
+
+        matched_rel = None
+        if decoded_remote == old_posix:
+            matched_rel = ""
+        elif decoded_remote.startswith(old_posix + "/"):
+            matched_rel = decoded_remote[len(old_posix) + 1:]
+
+        if matched_rel is not None:
+            # Do not blindly rewrite a POSIX remote URI into a Windows drive path
+            if _is_windows_drive_path(new_posix):
+                return value
+            rebuilt_path = new_posix + (f"/{matched_rel}" if matched_rel else "")
+            if had_encoded_spaces:
+                rebuilt_path = quote(rebuilt_path, safe="/:")
+            return f"vscode-remote://{authority}{rebuilt_path}"
+        return value
+
+    # 3. Direct filesystem path (exact match or subpath at separator boundary)
+    if value == old_clean or value == old_posix or value == old_win:
+        return new_clean
+
+    for prefix, sep in ((old_posix, "/"), (old_win, "\\"), (old_win, "/")):
+        if value.startswith(prefix + sep):
+            rel = value[len(prefix) + 1:]
+            if target_sep == "\\":
+                rel_conv = rel.replace("/", "\\")
+            else:
+                rel_conv = rel.replace("\\", "/")
+            return new_clean + target_sep + rel_conv
+
+    return value
+
+
+def rewrite_paths(data: Any, old_prefix: str, new_prefix: str) -> Any:
+    """Recursively rewrite absolute project paths in conversation data.
+
+    Uses boundary-aware path/URI matching for explicit ``old_prefix`` ->
+    ``new_prefix`` mapping. Skips binary/encoded fields like
+    ``conversationState`` (base64-encoded protobuf) that should never be
+    modified.
     """
     if isinstance(data, str):
-        if old_prefix in data:
-            return data.replace(old_prefix, new_prefix)
-        return data
+        return _rewrite_path_string(data, old_prefix, new_prefix)
     elif isinstance(data, dict):
         return {
             k: (v if k in _SKIP_REWRITE_KEYS else rewrite_paths(v, old_prefix, new_prefix))
@@ -196,20 +312,27 @@ def _check_conflict(
     composer_id: str,
     incoming_bubble_ids: set[str],
     incoming_header_ids: Optional[set[str]] = None,
+    incoming_bubbles: Optional[dict[str, Any]] = None,
+    incoming_composer_data: Optional[dict[str, Any]] = None,
 ) -> str:
-    """Compare local chat state against incoming snapshot.
+    """Compare local chat state against incoming snapshot using content IDs and hashes.
 
-    Compares both bubble IDs and conversation header IDs to determine
-    the relationship. This is necessary because bubbles can exist locally
-    (from a previous import) without being listed in the composerData
-    headers, making bubble-only comparison misleading.
+    Uses stable bubble IDs as the primary comparison when both local and incoming
+    bubble-ID sets are available, and checks canonical payload hashes for shared
+    IDs so equal IDs with mutated content are detected as ``"diverged"``.
+
+    Falls back safely to ``fullConversationHeadersOnly`` and legacy
+    ``conversationMap`` when bubble IDs are absent on either side. Never
+    assumes ``"local_ahead"`` merely because incoming bubble IDs are empty, and
+    never assumes ``"identical"`` merely because both ID sets are empty.
 
     Returns one of:
       "new"            - chat doesn't exist locally
-      "identical"      - same messages in both
-      "incoming_newer" - incoming has content the local doesn't
-      "local_ahead"    - local has all incoming content plus more
-      "diverged"       - both have content the other doesn't
+      "identical"      - same content IDs and matching payloads in both
+      "incoming_newer" - incoming is a strict superset of local with matching overlap
+      "local_ahead"    - local is a strict superset of incoming with matching overlap
+      "diverged"       - each side has unique IDs or overlapping IDs have differing payloads
+      "ambiguous"      - neither side has comparable IDs/hashes to decide safely
     """
     if not global_db_path.exists():
         return "new"
@@ -218,40 +341,191 @@ def _check_conflict(
         local_keys = cdb.list_keys(f"bubbleId:{composer_id}:")
         local_data = cdb.get_json(f"composerData:{composer_id}")
 
-    if not local_keys:
-        return "new"
+        if not local_keys and local_data is None:
+            return "new"
 
-    if not incoming_bubble_ids:
-        return "local_ahead"
+        prefix_len = len(f"bubbleId:{composer_id}:")
+        local_bubble_ids = {k[prefix_len:] for k in local_keys}
+        local_header_ids = content.extract_header_ids(local_data)
+        inc_header_ids = set(incoming_header_ids) if incoming_header_ids else set()
 
-    prefix_len = len(f"bubbleId:{composer_id}:")
-    local_bubble_ids = {k[prefix_len:] for k in local_keys}
+        local_cmap = (
+            local_data.get("conversationMap")
+            if isinstance(local_data, dict) and isinstance(local_data.get("conversationMap"), dict)
+            else {}
+        )
+        inc_cmap = (
+            incoming_composer_data.get("conversationMap")
+            if isinstance(incoming_composer_data, dict)
+            and isinstance(incoming_composer_data.get("conversationMap"), dict)
+            else {}
+        )
 
-    local_only_bubbles = local_bubble_ids - incoming_bubble_ids
-    incoming_only_bubbles = incoming_bubble_ids - local_bubble_ids
+        # Case 1: Both sides have bubble IDs (primary path)
+        if local_bubble_ids and incoming_bubble_ids:
+            shared = local_bubble_ids & incoming_bubble_ids
+            if incoming_bubbles is not None:
+                for bid in sorted(shared):
+                    local_bubble = cdb.get_json(f"bubbleId:{composer_id}:{bid}")
+                    inc_bubble = incoming_bubbles.get(bid)
+                    if content.canonical_json_hash(local_bubble) != content.canonical_json_hash(inc_bubble):
+                        return "diverged"
 
-    # Also compare headers if provided
-    local_header_ids = set()
-    if local_data:
-        local_header_ids = {
-            h.get("bubbleId") for h in local_data.get("fullConversationHeadersOnly", [])
-            if h.get("bubbleId")
-        }
-    incoming_only_headers = set()
-    if incoming_header_ids:
-        incoming_only_headers = incoming_header_ids - local_header_ids
+            local_only_bubbles = local_bubble_ids - incoming_bubble_ids
+            incoming_only_bubbles = incoming_bubble_ids - local_bubble_ids
 
-    has_local_only = bool(local_only_bubbles)
-    has_incoming_only = bool(incoming_only_bubbles) or bool(incoming_only_headers)
+            if local_only_bubbles and incoming_only_bubbles:
+                return "diverged"
+            if local_only_bubbles:
+                return "local_ahead"
+            if incoming_only_bubbles:
+                return "incoming_newer"
 
-    if not has_local_only and not has_incoming_only:
-        return "identical"
-    elif has_local_only and has_incoming_only:
-        return "diverged"
-    elif has_local_only:
-        return "local_ahead"
-    else:
-        return "incoming_newer"
+            # Same bubble IDs and matching payloads: check header IDs as tie-breaker
+            local_only_headers = local_header_ids - inc_header_ids
+            incoming_only_headers = inc_header_ids - local_header_ids
+            if local_only_headers and incoming_only_headers:
+                return "diverged"
+            if incoming_only_headers:
+                return "incoming_newer"
+            if local_only_headers:
+                return "local_ahead"
+            return "identical"
+
+        # Case 2: Local has bubbles, incoming has NO bubbles
+        if local_bubble_ids and not incoming_bubble_ids:
+            if inc_header_ids:
+                local_known = local_bubble_ids | local_header_ids
+                if inc_header_ids - local_known:
+                    return "diverged"
+                return "local_ahead"
+            if inc_cmap:
+                inc_map_ids = set(inc_cmap.keys())
+                if inc_map_ids - local_bubble_ids:
+                    return "diverged"
+                return "local_ahead"
+            # Incoming has no bubbles, no headers, and no conversationMap -> cannot safely overwrite
+            return "ambiguous"
+
+        # Case 3: Local has NO bubbles, incoming has bubbles
+        if not local_bubble_ids and incoming_bubble_ids:
+            if local_header_ids:
+                if local_header_ids - incoming_bubble_ids:
+                    return "diverged"
+                return "incoming_newer"
+            if local_cmap:
+                local_map_ids = set(local_cmap.keys())
+                if local_map_ids - incoming_bubble_ids:
+                    return "diverged"
+                return "incoming_newer"
+            # Local only had an empty composerData stub with no content
+            return "incoming_newer"
+
+        # Case 4: Neither side has bubble IDs — use header IDs fallback
+        if local_header_ids or inc_header_ids:
+            local_only = local_header_ids - inc_header_ids
+            incoming_only = inc_header_ids - local_header_ids
+            if local_only and incoming_only:
+                return "diverged"
+            if local_only:
+                return "local_ahead"
+            if incoming_only:
+                return "incoming_newer"
+
+            # Same header IDs: verify payload equality when conversationMap/composerData available
+            if local_cmap or inc_cmap:
+                if content.canonical_json_hash(local_cmap) != content.canonical_json_hash(inc_cmap):
+                    return "diverged"
+            elif incoming_composer_data is not None and local_data is not None:
+                if content.canonical_json_hash(
+                    local_data.get("fullConversationHeadersOnly")
+                ) != content.canonical_json_hash(
+                    incoming_composer_data.get("fullConversationHeadersOnly")
+                ):
+                    return "diverged"
+            return "identical"
+
+        # Case 5: Both bubble IDs and header IDs are empty — check legacy conversationMap
+        if local_cmap or inc_cmap:
+            local_map_ids = set(local_cmap.keys())
+            inc_map_ids = set(inc_cmap.keys())
+            shared_map = local_map_ids & inc_map_ids
+            for mid in sorted(shared_map):
+                if content.canonical_json_hash(local_cmap[mid]) != content.canonical_json_hash(inc_cmap[mid]):
+                    return "diverged"
+            local_only = local_map_ids - inc_map_ids
+            incoming_only = inc_map_ids - local_map_ids
+            if local_only and incoming_only:
+                return "diverged"
+            if local_only:
+                return "local_ahead"
+            if incoming_only:
+                return "incoming_newer"
+            return "identical"
+
+        # Both sides have zero comparable IDs — never claim identical or overwrite blindly
+        return "ambiguous"
+
+
+def _restore_transcript(
+    composer_id: str,
+    transcript: Optional[str],
+    target_project_path: str,
+) -> tuple[bool, str]:
+    """Restore a conversation transcript into the native transcript directory if present.
+
+    Does not create arbitrary directories or guess paths. Refuses to overwrite an
+    existing transcript with different content.
+
+    Returns ``(ok, status)`` where status is one of:
+      - ``"absent"`` (snapshot has no transcript)
+      - ``"unsupported_no_dir"`` (target native transcript directory does not exist)
+      - ``"identical"`` (existing transcript matches snapshot)
+      - ``"restored:<path>"`` (written atomically)
+      - ``"conflict:<path>"`` (existing transcript differs; not overwritten)
+      - ``"error:<message>"`` (I/O failure)
+    """
+    if transcript is None:
+        return True, "absent"
+
+    transcript_dir = paths.find_transcript_dir(target_project_path)
+    if transcript_dir is None:
+        return True, "unsupported_no_dir"
+
+    target_file = transcript_dir / f"{composer_id}.txt"
+    if target_file.exists():
+        try:
+            existing = target_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            return False, f"error:{exc}"
+        if existing == transcript:
+            return True, "identical"
+        return False, f"conflict:{target_file}"
+
+    # Atomic write into existing transcript_dir
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(transcript_dir),
+            prefix=f".{composer_id}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp.write(transcript)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp_path = tmp.name
+        os.replace(tmp_path, target_file)
+        return True, f"restored:{target_file}"
+    except OSError as exc:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return False, f"error:{exc}"
 
 
 def import_snapshot(
@@ -263,240 +537,343 @@ def import_snapshot(
     """Import a conversation snapshot into Cursor's databases.
 
     Args:
-        snapshot_path: Path to the .json snapshot file.
+        snapshot_path: Path to the .json/.json.gz snapshot file.
         target_project_path: The project path on this machine.
         target_workspace_dir: Optional workspace directory to import into.
             If not provided, uses find_or_create_workspace() to find/create one.
         skip_backup: If True, skip creating DB backups (caller handles it).
 
-    Returns True on success, False on failure.
+    Returns True on success (or safe no-op skip), False on validation error,
+    conflict refusal, write failure, or verification failure.
     """
-    # Load snapshot
+    # ── Step 0: Load, validate, and decode untrusted snapshot before any writes ─
     try:
         snapshot = read_snapshot_file(snapshot_path)
     except (json.JSONDecodeError, OSError, gzip.BadGzipFile) as e:
         print(f"Error reading snapshot: {e}", file=sys.stderr)
         return False
 
-    if snapshot.get("version") not in (1, 2, 3):
-        print(f"Error: Unsupported snapshot version: {snapshot.get('version')}", file=sys.stderr)
+    valid, validation_err = content.validate_snapshot(snapshot)
+    if not valid:
+        print(f"Error: Invalid snapshot ({validation_err})", file=sys.stderr)
         return False
 
-    composer_id = snapshot["composerId"]
-    source_path = snapshot.get("sourceProjectPath", "")
+    decoded_agent_blobs, blob_err = content.decode_agent_blobs(snapshot.get("agentBlobs"))
+    if blob_err is not None or decoded_agent_blobs is None:
+        print(f"Error: Invalid agent blobs ({blob_err})", file=sys.stderr)
+        return False
+
+    composer_id: str = snapshot["composerId"]
+    source_path = snapshot.get("sourceProjectPath") or ""
     target_path = os.path.normpath(target_project_path)
 
-    composer_data = snapshot["composerData"]
+    composer_data: dict = snapshot["composerData"]
+    content_blobs: dict = snapshot.get("contentBlobs") or {}
+    message_contexts: dict = snapshot.get("messageContexts") or {}
+    bubble_entries: dict = snapshot.get("bubbleEntries") or {}
+    checkpoints: dict = snapshot.get("checkpoints") or {}
+    transcript: Optional[str] = snapshot.get("transcript")
 
-    # Skip empty conversations (new-but-never-used chats)
-    headers = composer_data.get("fullConversationHeadersOnly", [])
-    if not headers and not composer_data.get("name"):
-        print(f"  Skipping empty conversation {composer_id[:12]}...")
+    # Empty-conversation guard: inspect bubbles, headers, and legacy conversationMap
+    snap_summary = content.summarize_snapshot_content(snapshot)
+    if not snap_summary.has_conversation_content:
+        print(f"  Skipping empty conversation {composer_id[:12]}... (no bubbles or headers)")
         return True  # Not an error, just nothing to import
 
-    # Rewrite paths if the project is at a different location
+    # Rewrite paths cleanly before conflict payload comparison and DB writes
     if source_path and source_path != target_path:
         print(f"  Rewriting paths: {source_path} -> {target_path}")
         composer_data = rewrite_paths(composer_data, source_path, target_path)
-
-    content_blobs = snapshot.get("contentBlobs", {})
-    message_contexts = snapshot.get("messageContexts", {})
-    bubble_entries = snapshot.get("bubbleEntries", {})
-    checkpoints = snapshot.get("checkpoints", {})
-    agent_blobs = snapshot.get("agentBlobs", {})
+        if bubble_entries:
+            bubble_entries = {
+                bid: rewrite_paths(bdata, source_path, target_path)
+                for bid, bdata in bubble_entries.items()
+            }
+        if checkpoints:
+            checkpoints = {
+                cp_id: rewrite_paths(cp_data, source_path, target_path)
+                for cp_id, cp_data in checkpoints.items()
+            }
+        if message_contexts:
+            message_contexts = {
+                mk: rewrite_paths(ctx, source_path, target_path)
+                for mk, ctx in message_contexts.items()
+            }
 
     # ── Conflict check ──────────────────────────────────────────────
     global_db_path = paths.get_global_db_path()
     incoming_bubble_ids = set(bubble_entries.keys())
-    incoming_header_ids = {
-        h.get("bubbleId") for h in headers if h.get("bubbleId")
-    }
+    incoming_header_ids = content.extract_header_ids(composer_data)
     conflict = _check_conflict(
-        global_db_path, composer_id, incoming_bubble_ids, incoming_header_ids,
+        global_db_path,
+        composer_id,
+        incoming_bubble_ids,
+        incoming_header_ids,
+        incoming_bubbles=bubble_entries if bubble_entries else None,
+        incoming_composer_data=composer_data,
     )
-    chat_name = composer_data.get("name", "Untitled")
+    chat_name = composer_data.get("name") or "Untitled"
     source_label = snapshot.get("sourceHost") or snapshot.get("sourceMachine") or "remote"
+    snap_count = snap_summary.primary_count
+    snap_metric = snap_summary.primary_metric
 
     if conflict == "local_ahead":
         with db.CursorDB(global_db_path) as cdb:
-            ld = cdb.get_json(f"composerData:{composer_id}")
-        local_count = len((ld or {}).get("fullConversationHeadersOnly", []))
-        snap_count = len(headers)
+            local_summary = content.summarize_local_content(cdb, composer_id)
         print(
-            f"  Skipped: \"{chat_name}\" — local has {local_count} msgs, "
-            f"snapshot has {snap_count} (local is newer, nothing to import)"
+            f"  Skipped: \"{chat_name}\" — local has {local_summary.primary_count} "
+            f"{local_summary.primary_metric}, snapshot has {snap_count} {snap_metric} "
+            f"(local is newer, nothing to import)"
         )
         return True
 
     if conflict == "identical":
-        print(f"  Skipped: \"{chat_name}\" — already up to date ({len(headers)} msgs)")
+        print(f"  Skipped: \"{chat_name}\" — already up to date ({snap_count} {snap_metric})")
         return True
 
+    if conflict == "diverged":
+        print(
+            f"  Refused (diverged): \"{chat_name}\" — local and {source_label} have "
+            f"divergent content or conflicting payloads for composer {composer_id[:12]}...",
+            file=sys.stderr,
+        )
+        print(
+            "  Local conversation was left untouched because partial ID remapping is unsafe.",
+            file=sys.stderr,
+        )
+        return False
+
+    if conflict == "ambiguous":
+        print(
+            f"  Refused (ambiguous): \"{chat_name}\" — cannot safely compare local and "
+            f"incoming content for composer {composer_id[:12]}...; local data preserved.",
+            file=sys.stderr,
+        )
+        return False
+
     if conflict == "new":
-        print(f"  New chat: \"{chat_name}\" ({len(headers)} msgs from {source_label})")
+        print(f"  New chat: \"{chat_name}\" ({snap_count} {snap_metric} from {source_label})")
 
     if conflict == "incoming_newer":
         with db.CursorDB(global_db_path) as cdb:
-            ld = cdb.get_json(f"composerData:{composer_id}")
-        local_count = len((ld or {}).get("fullConversationHeadersOnly", []))
-        snap_count = len(headers)
+            local_summary = content.summarize_local_content(cdb, composer_id)
         print(
-            f"  Updating: \"{chat_name}\" — local has {local_count} msgs, "
-            f"snapshot has {snap_count} from {source_label}"
+            f"  Updating: \"{chat_name}\" — local has {local_summary.primary_count} "
+            f"{local_summary.primary_metric}, snapshot has {snap_count} {snap_metric} "
+            f"from {source_label}"
         )
 
-    if conflict == "diverged":
-        # Both local and incoming have unique messages — they've branched.
-        # Keep the local version untouched and import the incoming snapshot
-        # as a separate conversation with a new ID and a renamed title.
-        new_id = str(uuid.uuid4())
-        new_name = f"{chat_name} (from {source_label})"
-        composer_data["composerId"] = new_id
-        composer_data["name"] = new_name
-        composer_id = new_id
-        print(
-            f"  Diverged: \"{chat_name}\" — local and {source_label} both have unique messages"
+    # ── Prepare complete global DB write plan before touching disk ──
+    write_items: list[tuple[str, Any]] = [
+        (f"composerData:{composer_id}", json.dumps(composer_data, separators=(",", ":"))),
+    ]
+    for h, v in content_blobs.items():
+        write_items.append((f"composer.content.{h}", v))
+    for msg_key, context in message_contexts.items():
+        write_items.append(
+            (f"messageRequestContext:{composer_id}:{msg_key}", json.dumps(context, separators=(",", ":")))
         )
-        print(
-            f"            Importing as separate chat: \"{new_name}\""
+    for bubble_id, bubble_data in bubble_entries.items():
+        write_items.append(
+            (f"bubbleId:{composer_id}:{bubble_id}", json.dumps(bubble_data, separators=(",", ":")))
         )
+    for cp_id, cp_data in checkpoints.items():
+        write_items.append(
+            (f"checkpointId:{composer_id}:{cp_id}", json.dumps(cp_data, separators=(",", ":")))
+        )
+    for bid, raw_bytes in decoded_agent_blobs.items():
+        write_items.append((f"agentKv:blob:{bid}", raw_bytes))
 
     # ── Step 1: Backup global DB ────────────────────────────────────
+    global_backup_path: Optional[Path] = None
     if not skip_backup and global_db_path.exists():
-        backup_path = db.backup_db(global_db_path)
-        print(f"  Backed up global DB to {backup_path.name}")
+        global_backup_path = db.backup_db(global_db_path)
+        print(f"  Backed up global DB to {global_backup_path.name}")
 
-    # ── Step 2: Write conversation data to global DB ────────────────
+    # ── Step 2: Write all conversation data in a single transaction ─
     global_cdb = db.CursorDB(global_db_path)
     try:
-        # Write the main conversation data
-        global_cdb.write_json(f"composerData:{composer_id}", composer_data)
-
-        # Write content blobs
-        if content_blobs:
-            global_cdb.write_batch(
-                [(f"composer.content.{h}", v) for h, v in content_blobs.items()]
-            )
-
-        # Write message contexts (batch)
-        if message_contexts:
-            global_cdb.write_json_batch([
-                (f"messageRequestContext:{composer_id}:{msg_key}", context)
-                for msg_key, context in message_contexts.items()
-            ])
-
-        # Write bubble entries in a single transaction (can be 50K+ entries)
-        if bubble_entries:
-            if source_path and source_path != target_path:
-                bubble_entries = {
-                    bid: rewrite_paths(bdata, source_path, target_path)
-                    for bid, bdata in bubble_entries.items()
-                }
-            global_cdb.write_json_batch([
-                (f"bubbleId:{composer_id}:{bubble_id}", bubble_data)
-                for bubble_id, bubble_data in bubble_entries.items()
-            ])
-
-        # Write checkpoint data (workspace state snapshots for agent continuation)
-        if checkpoints:
-            if source_path and source_path != target_path:
-                checkpoints = {
-                    cp_id: rewrite_paths(cp_data, source_path, target_path)
-                    for cp_id, cp_data in checkpoints.items()
-                }
-            global_cdb.write_json_batch([
-                (f"checkpointId:{composer_id}:{cp_id}", cp_data)
-                for cp_id, cp_data in checkpoints.items()
-            ])
-
-        # Write agent state blobs (encrypted context for conversation continuation)
-        if agent_blobs:
-            import base64
-            global_cdb.write_batch([
-                (f"agentKv:blob:{bid}", base64.b64decode(bdata))
-                for bid, bdata in agent_blobs.items()
-            ])
+        global_cdb.write_batch(write_items, table="cursorDiskKV")
+    except Exception as exc:
+        print(f"  ERROR: Failed writing to global DB (transaction rolled back): {exc}", file=sys.stderr)
+        return False
     finally:
         global_cdb.close()
 
     # ── Step 3: Register conversation in workspace DB ───────────────
-    if target_workspace_dir is not None:
-        ws_dir = target_workspace_dir
-    else:
-        ws_dir = find_or_create_workspace(target_path)
-    ws_db_path = ws_dir / "state.vscdb"
+    ws_backup_path: Optional[Path] = None
+    try:
+        if target_workspace_dir is not None:
+            ws_dir = target_workspace_dir
+        else:
+            ws_dir = find_or_create_workspace(target_path)
+        ws_db_path = ws_dir / "state.vscdb"
 
-    if not skip_backup and ws_db_path.exists():
-        backup_path = db.backup_db(ws_db_path)
-        print(f"  Backed up workspace DB to {backup_path.name}")
+        if not skip_backup and ws_db_path.exists():
+            ws_backup_path = db.backup_db(ws_db_path)
+            print(f"  Backed up workspace DB to {ws_backup_path.name}")
 
-    _register_in_workspace(composer_id, composer_data, ws_dir)
+        if not _register_in_workspace(composer_id, composer_data, ws_dir):
+            raise RuntimeError("Workspace registration returned False")
+    except Exception as exc:
+        print(
+            f"  ERROR: Global DB was updated, but workspace registration failed: {exc}",
+            file=sys.stderr,
+        )
+        if global_backup_path is not None:
+            print(
+                f"  Recovery: restore global DB backup from {global_backup_path}",
+                file=sys.stderr,
+            )
+        if ws_backup_path is not None:
+            print(
+                f"  Recovery: restore workspace DB backup from {ws_backup_path}",
+                file=sys.stderr,
+            )
+        return False
 
-    # ── Step 4: Verify writes ─────────────────────────────────────────
+    # ── Step 4: Verify global DB writes ─────────────────────────────
     verify_cdb = db.CursorDB(global_db_path)
     try:
         written = verify_cdb.get_json(f"composerData:{composer_id}")
-        if not written:
+        if not isinstance(written, dict):
             print("  WARNING: composerData not found in global DB after write!", file=sys.stderr)
             return False
+
         if bubble_entries:
+            written_bubble_keys = verify_cdb.list_keys(f"bubbleId:{composer_id}:")
+            if len(written_bubble_keys) < len(bubble_entries):
+                print(
+                    f"  WARNING: Expected at least {len(bubble_entries)} bubble entries, "
+                    f"found {len(written_bubble_keys)}!",
+                    file=sys.stderr,
+                )
+                return False
             sample_key = next(iter(bubble_entries))
             sample = verify_cdb.get_json(f"bubbleId:{composer_id}:{sample_key}")
-            if not sample:
+            if sample is None:
                 print("  WARNING: bubble entries not found in global DB after write!", file=sys.stderr)
                 return False
 
-        final_name = composer_data.get("name", chat_name)
-        final_msgs = len(written.get("fullConversationHeadersOnly", []))
-        if conflict == "new":
-            print(f"  Imported: \"{final_name}\" ({final_msgs} msgs, {len(bubble_entries)} bubbles)")
-        elif conflict == "diverged":
-            print(f"  Copied: \"{final_name}\" ({final_msgs} msgs) — original \"{chat_name}\" left unchanged")
-        elif conflict == "incoming_newer":
-            print(f"  Updated: \"{final_name}\" → {final_msgs} msgs")
-        else:
-            print(f"  Done: \"{final_name}\" ({final_msgs} msgs)")
+        if checkpoints:
+            written_cp_keys = verify_cdb.list_keys(f"checkpointId:{composer_id}:")
+            if len(written_cp_keys) < len(checkpoints):
+                print(
+                    f"  WARNING: Expected at least {len(checkpoints)} checkpoints, "
+                    f"found {len(written_cp_keys)}!",
+                    file=sys.stderr,
+                )
+                return False
+
+        if message_contexts:
+            written_ctx_keys = verify_cdb.list_keys(f"messageRequestContext:{composer_id}:")
+            if len(written_ctx_keys) < len(message_contexts):
+                print(
+                    f"  WARNING: Expected at least {len(message_contexts)} message contexts, "
+                    f"found {len(written_ctx_keys)}!",
+                    file=sys.stderr,
+                )
+                return False
+
+        if content_blobs:
+            sample_hash = next(iter(content_blobs))
+            if verify_cdb.get_disk_kv(f"composer.content.{sample_hash}") is None:
+                print("  WARNING: content blob not found in global DB after write!", file=sys.stderr)
+                return False
+
+        if decoded_agent_blobs:
+            for bid, expected_bytes in decoded_agent_blobs.items():
+                actual_bytes = verify_cdb.get_item_binary(
+                    f"agentKv:blob:{bid}", table="cursorDiskKV"
+                )
+                if actual_bytes != expected_bytes:
+                    print(
+                        f"  WARNING: agent blob '{bid}' verification failed after write!",
+                        file=sys.stderr,
+                    )
+                    return False
+
+        final_summary = content.summarize_local_content(verify_cdb, composer_id, written)
     finally:
         verify_cdb.close()
+
+    # ── Step 5: Restore transcript if present and target dir exists ─
+    transcript_ok, transcript_status = _restore_transcript(
+        composer_id, transcript, target_path
+    )
+    if not transcript_ok:
+        print(
+            f"  ERROR: Database import succeeded, but transcript restore failed ({transcript_status}).",
+            file=sys.stderr,
+        )
+        print(
+            "  Existing transcript was preserved untouched; snapshot retains incoming transcript.",
+            file=sys.stderr,
+        )
+        if global_backup_path is not None:
+            print(f"  Recovery: global DB backup is at {global_backup_path}", file=sys.stderr)
+        return False
+    elif transcript_status == "unsupported_no_dir":
+        print(
+            "  Note: Snapshot contains a transcript, but no native transcript directory "
+            "exists for this project; transcript preserved in snapshot only."
+        )
+    elif transcript_status.startswith("restored:"):
+        print(f"  Restored transcript: {transcript_status[len('restored:'):]}")
+
+    final_name = composer_data.get("name") or chat_name
+    detail = f"{final_summary.bubble_count} bubbles, {final_summary.header_count} headers"
+    if conflict == "new":
+        print(f"  Imported: \"{final_name}\" ({detail})")
+    elif conflict == "incoming_newer":
+        print(f"  Updated: \"{final_name}\" → {detail}")
+    else:
+        print(f"  Done: \"{final_name}\" ({detail})")
 
     return True
 
 
 def get_sync_status_for_snapshot(
     composer_id: str,
-    snapshot_msg_count: int,
+    snapshot_content_count: int,
     _cdb: "Optional[db.CursorDB]" = None,
 ) -> str:
-    """Lightweight sync status check using only message counts.
+    """Lightweight sync status check comparing local content count vs snapshot metadata.
 
-    Compares the local header count against the snapshot's messageCount
-    from the .meta.json sidecar (no decompression needed).
+    Uses ``summarize_local_content`` (preferring ``bubbleId`` entries over
+    ``fullConversationHeadersOnly``) so bubble-only conversations are compared
+    accurately without decompressing the snapshot.
+
+    Note: Equal counts are only a heuristic for display; full imports always
+    run content-based ID and payload conflict checks in ``_check_conflict()``.
 
     Pass an open CursorDB via _cdb to avoid re-copying the global DB.
 
     Returns one of:
       "not_local"     - conversation doesn't exist in local DB
-      "up_to_date"    - same message count
-      "local_ahead"   - local has more messages than snapshot
-      "behind"        - snapshot has more messages than local
+      "up_to_date"    - same primary content count
+      "local_ahead"   - local has higher content count than snapshot
+      "behind"        - snapshot has higher content count than local
     """
     if _cdb is not None:
         local_data = _cdb.get_json(f"composerData:{composer_id}")
+        local_summary = content.summarize_local_content(_cdb, composer_id, local_data)
     else:
         global_db_path = paths.get_global_db_path()
         if not global_db_path.exists():
             return "not_local"
         with db.CursorDB(global_db_path) as cdb:
             local_data = cdb.get_json(f"composerData:{composer_id}")
+            local_summary = content.summarize_local_content(cdb, composer_id, local_data)
 
-    if not local_data:
+    if local_data is None and local_summary.bubble_count == 0:
         return "not_local"
 
-    local_count = len(local_data.get("fullConversationHeadersOnly", []))
+    local_count = local_summary.primary_count
 
-    if local_count == snapshot_msg_count:
+    if local_count == snapshot_content_count:
         return "up_to_date"
-    elif local_count > snapshot_msg_count:
+    elif local_count > snapshot_content_count:
         return "local_ahead"
     else:
         return "behind"
@@ -513,9 +890,9 @@ def get_push_status_for_conversation(
 
     Returns one of:
       "never_pushed"  - no snapshot exists for this conversation
-      "up_to_date"    - snapshot matches local message count
-      "local_ahead"   - local has more messages than the snapshot
-      "behind"        - snapshot has more messages (pushed from elsewhere)
+      "up_to_date"    - snapshot matches local primary content count
+      "local_ahead"   - local has higher content count than the snapshot
+      "behind"        - snapshot has higher content count (pushed from elsewhere)
     """
     snapshots_dir = paths.get_snapshots_dir()
     project_dir = snapshots_dir / project_identifier
@@ -523,27 +900,38 @@ def get_push_status_for_conversation(
         return "never_pushed"
 
     meta_path = project_dir / f"{composer_id}.meta.json"
-    if not meta_path.exists():
+    snapshot_gz = project_dir / f"{composer_id}.json.gz"
+    snapshot_json = project_dir / f"{composer_id}.json"
+
+    if snapshot_gz.exists() or (project_dir / f"{composer_id}.json.gz.00").exists():
+        meta = read_snapshot_meta(snapshot_gz)
+    elif snapshot_json.exists():
+        meta = read_snapshot_meta(snapshot_json)
+    elif meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            return "never_pushed"
+    else:
         return "never_pushed"
 
-    try:
-        meta = json.loads(meta_path.read_text())
-    except (json.JSONDecodeError, OSError):
-        return "never_pushed"
-
-    snapshot_count = meta.get("messageCount", 0)
+    snapshot_count = content.metadata_primary_count(meta)
 
     if _cdb is not None:
         local_data = _cdb.get_json(f"composerData:{composer_id}")
+        local_summary = content.summarize_local_content(_cdb, composer_id, local_data)
     else:
         global_db_path = paths.get_global_db_path()
+        if not global_db_path.exists():
+            return "never_pushed"
         with db.CursorDB(global_db_path) as cdb:
             local_data = cdb.get_json(f"composerData:{composer_id}")
+            local_summary = content.summarize_local_content(cdb, composer_id, local_data)
 
-    if not local_data:
+    if local_data is None and local_summary.bubble_count == 0:
         return "never_pushed"
 
-    local_count = len(local_data.get("fullConversationHeadersOnly", []))
+    local_count = local_summary.primary_count
 
     if local_count == snapshot_count:
         return "up_to_date"
@@ -1279,11 +1667,11 @@ def doctor_audit() -> dict:
                 continue
 
             name = cd.get("name") or ""
-            msgs = len(cd.get("fullConversationHeadersOnly", []))
+            summary = content.summarize_local_content(cdb, cid, cd)
 
             if cid in registered_ids:
                 registered_count += 1
-            elif msgs == 0 and not name:
+            elif not summary.has_conversation_content and not name:
                 empty_count += 1
             else:
                 best_ws = _find_best_workspace(cid, cd, cdb, ws_by_path)
@@ -1296,7 +1684,10 @@ def doctor_audit() -> dict:
                 orphaned.append({
                     "composerId": cid,
                     "name": name or "Untitled",
-                    "messageCount": msgs,
+                    "bubbleCount": summary.bubble_count,
+                    "headerCount": summary.header_count,
+                    "messageCount": summary.primary_count,
+                    "metric": summary.primary_metric,
                     "createdAt": cd.get("createdAt", 0),
                     "lastUpdatedAt": cd.get("lastUpdatedAt", 0),
                     "likelyWorkspace": ws_label,
@@ -1566,8 +1957,8 @@ def migrate_to_global_headers(
                 cd = read_cdb.get_json(f"composerData:{cid}")
                 if not cd:
                     continue
-                msgs = len(cd.get("fullConversationHeadersOnly", []))
-                if msgs == 0 and not cd.get("name"):
+                summary = content.summarize_local_content(read_cdb, cid, cd)
+                if not summary.has_conversation_content and not cd.get("name"):
                     continue
                 entry = _build_composer_header_entry(cid, cd)
 
@@ -1684,16 +2075,18 @@ def list_all_chats_with_sizes() -> list[dict]:
             cd = gcdb.get_json(key)
             if not cd:
                 continue
-            msgs = len(cd.get("fullConversationHeadersOnly", []))
+            header_count = len(cd.get("fullConversationHeadersOnly") or []) if isinstance(cd.get("fullConversationHeadersOnly"), list) else 0
             name = cd.get("name", "")
             bubble_count = bubble_counts.get(cid, 0)
             checkpoint_count = checkpoint_counts.get(cid, 0)
             key_count = 1 + bubble_count + checkpoint_count
+            primary_count = bubble_count if bubble_count > 0 else header_count
 
             results.append({
                 "composerId": cid,
                 "name": name,
-                "messageCount": msgs,
+                "messageCount": primary_count,
+                "headerCount": header_count,
                 "keyCount": key_count,
                 "bubbleCount": bubble_count,
                 "checkpointCount": checkpoint_count,

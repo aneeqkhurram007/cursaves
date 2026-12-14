@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from . import __version__, db, export, paths
+from . import __version__, content, db, export, paths
 from .backends import GitBackend, S3Backend, SyncBackend, get_backend, load_config, save_config
 from .importer import (
     copy_between_workspaces,
@@ -229,20 +229,21 @@ def cmd_snapshots(args):
             for sf in snapshot_files:
                 meta = read_snapshot_meta(sf)
                 chat_name = meta.get("name") or "Untitled"
-                msgs = meta.get("messageCount", 0)
+                count = content.metadata_primary_count(meta)
+                metric = content.metadata_metric_label(meta)
                 exported = (meta.get("exportedAt") or "")[:16] or "unknown"
                 source_host = meta.get("sourceHost")
                 source = source_host or meta.get("sourceMachine") or "unknown"
                 cid = meta.get("composerId")
                 if cid:
-                    status = get_sync_status_for_snapshot(cid, msgs, _cdb=global_cdb)
+                    status = get_sync_status_for_snapshot(cid, count, _cdb=global_cdb)
                     status_label = f"[{format_sync_status(status)}]"
                 else:
                     status_label = ""
 
                 if len(chat_name) > 36:
                     chat_name = chat_name[:33] + "..."
-                print(f"    {chat_name:<38} {msgs:>5} msgs  from {source:<16} {status_label}")
+                print(f"    {chat_name:<38} {count:>5} {metric:<7} from {source:<16} {status_label}")
     finally:
         if global_cdb:
             global_cdb.close()
@@ -361,15 +362,17 @@ def cmd_list(args):
         return
 
     print(f"Conversations for {project_path}\n")
-    print(f"{'ID':<40} {'Name':<30} {'Mode':<8} {'Msgs':>5}  {'Last Updated'}")
-    print("-" * 110)
+    print(f"{'ID':<40} {'Name':<30} {'Mode':<8} {'Content':>13}  {'Last Updated'}")
+    print("-" * 118)
 
     for c in conversations:
         name = c["name"]
         if len(name) > 28:
             name = name[:25] + "..."
+        metric = c.get("metric", "bubbles")
+        count_display = f"{c['messageCount']} {metric}"
         print(
-            f"{c['id']:<40} {name:<30} {c['mode']:<8} {c['messageCount']:>5}  {c['lastUpdated']}"
+            f"{c['id']:<40} {name:<30} {c['mode']:<8} {count_display:>13}  {c['lastUpdated']}"
         )
 
     print(f"\n{len(conversations)} conversation(s) total")
@@ -392,11 +395,13 @@ def cmd_export(args):
     print(f"Saved to {saved_path}")
 
     # Show summary
-    data = snapshot["composerData"]
-    headers = data.get("fullConversationHeadersOnly", [])
+    summary = content.summarize_snapshot_content(snapshot)
     blobs = snapshot.get("contentBlobs", {})
-    print(f"  Messages: {len(headers)}")
+    agent_blobs = snapshot.get("agentBlobs", {})
+    print(f"  Bubbles: {summary.bubble_count}")
+    print(f"  Headers: {summary.header_count}")
     print(f"  Content blobs: {len(blobs)}")
+    print(f"  Agent blobs: {len(agent_blobs)}")
     print(f"  Source: {snapshot['sourceMachine']}")
 
 
@@ -836,12 +841,12 @@ def _pull_behind(sync_dir: Path) -> int:
                     continue
 
                 # Skip snapshots we've already handled as diverged
-                msg_count = meta.get("messageCount", 0)
+                snap_count = content.metadata_primary_count(meta)
                 prev_handled = handled.get(cid)
-                if prev_handled and prev_handled >= msg_count:
+                if prev_handled and prev_handled >= snap_count:
                     continue
 
-                status = get_sync_status_for_snapshot(cid, msg_count, _cdb=global_cdb)
+                status = get_sync_status_for_snapshot(cid, snap_count, _cdb=global_cdb)
                 if status in ("behind", "not_local"):
                     behind_snapshots.append((sf, meta))
 
@@ -902,10 +907,10 @@ def _pull_behind(sync_dir: Path) -> int:
                     if ok:
                         total_imported += 1
 
-                # Record that we've handled this snapshot at this message count
+                # Record that we've handled this snapshot at this content count
                 # so diverged conversations don't get re-imported every sync
-                msg_count = meta.get("messageCount", 0)
-                handled[cid] = msg_count
+                snap_count = content.metadata_primary_count(meta)
+                handled[cid] = snap_count
     finally:
         if global_cdb:
             global_cdb.close()
@@ -1116,7 +1121,8 @@ def cmd_pull(args):
                     "file": sf,
                     "composerId": meta.get("composerId"),
                     "name": meta.get("name") or "Untitled",
-                    "msgs": meta.get("messageCount", 0),
+                    "msgs": content.metadata_primary_count(meta),
+                    "metric": content.metadata_metric_label(meta),
                     "exported": (meta.get("exportedAt") or "")[:16] or "unknown",
                     "source": source_host or meta.get("sourceMachine") or "unknown",
                 })
@@ -1554,8 +1560,8 @@ def cmd_doctor(args):
     print(
         f"  ─── Orphaned chats ({len(orphaned)}) ──────────────────────────────────\n"
     )
-    print(f"  {'#':<4} {'Name':<36} {'Msgs':>5}  {'Likely Workspace'}")
-    print(f"  {'-' * 75}")
+    print(f"  {'#':<4} {'Name':<36} {'Content':>13}  {'Likely Workspace'}")
+    print(f"  {'-' * 83}")
 
     for i, chat in enumerate(orphaned, 1):
         name = chat["name"]
@@ -1564,7 +1570,9 @@ def cmd_doctor(args):
         ws = chat.get("likelyWorkspace") or "unknown"
         if len(ws) > 22:
             ws = ws[:19] + "..."
-        print(f"  {i:<4} {name:<36} {chat['messageCount']:>5}  {ws}")
+        metric = chat.get("metric", "bubbles")
+        count_display = f"{chat['messageCount']} {metric}"
+        print(f"  {i:<4} {name:<36} {count_display:>13}  {ws}")
 
     print()
 
@@ -1626,8 +1634,14 @@ def cmd_purge(args):
             print(f"  No chats matching workspace '{ws_filter}'.")
             return
 
-    with_content = [c for c in all_chats if c["messageCount"] > 0 or c["name"]]
-    stubs = [c for c in all_chats if c["messageCount"] == 0 and not c["name"]]
+    with_content = [
+        c for c in all_chats
+        if c.get("bubbleCount", 0) > 0 or c.get("headerCount", 0) > 0 or c["messageCount"] > 0 or c["name"]
+    ]
+    stubs = [
+        c for c in all_chats
+        if c.get("bubbleCount", 0) == 0 and c.get("headerCount", 0) == 0 and c["messageCount"] == 0 and not c["name"]
+    ]
     total_keys = sum(c["keyCount"] for c in all_chats)
 
     print(

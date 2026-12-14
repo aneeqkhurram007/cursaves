@@ -315,9 +315,21 @@ A conversation with 1000 messages will have 1000 separate `bubbleId:` entries in
 ### How to identify the storage format
 
 - **Legacy (v1/v2):** `conversationMap` in `composerData` is populated with message content
-- **Current (v3):** `conversationMap` is empty or absent; messages are in `bubbleId:` entries
+- **v3 (headers + bubbles):** `conversationMap` is empty or absent; `fullConversationHeadersOnly` lists headers and content lives in `bubbleId:` entries
+- **Current Grok Build / newer Cursor-compatible format (bubble-only headers):** `fullConversationHeadersOnly` may be empty (`[]`) even when the conversation has full `bubbleId:{composerId}:*` entries and `agentKv:blob:*` state blobs. `cursaves` therefore derives primary content metrics from `bubbleEntries` / `bubbleId:` keys and falls back to `fullConversationHeadersOnly` and `conversationMap` only when bubble records are absent.
 
-Both formats use `fullConversationHeadersOnly` as the ordered message index.
+## Snapshot Field Symmetry (Export → Import)
+
+| Snapshot Field | Source | Destination | Path Rewriting | Notes |
+|---|---|---|---|---|
+| `composerData` | Global DB `cursorDiskKV` `composerData:{id}` | Global DB `cursorDiskKV` `composerData:{id}` | Yes (skips `conversationState`) | Metadata, headers, and protobuf `conversationState` |
+| `bubbleEntries` | Global DB `cursorDiskKV` `bubbleId:{id}:{bid}` | Global DB `cursorDiskKV` `bubbleId:{id}:{bid}` | Yes | Primary conversation content records |
+| `contentBlobs` | Global DB `cursorDiskKV` `composer.content.{hash}` | Global DB `cursorDiskKV` `composer.content.{hash}` | No | Content-addressed shared text blobs |
+| `messageContexts` | Global DB `cursorDiskKV` `messageRequestContext:{id}:{key}` | Global DB `cursorDiskKV` `messageRequestContext:{id}:{key}` | Yes | Supplementary per-request context |
+| `checkpoints` | Global DB `cursorDiskKV` `checkpointId:{id}:{cpId}` | Global DB `cursorDiskKV` `checkpointId:{id}:{cpId}` | Yes | Workspace diff checkpoints |
+| `agentBlobs` | Global DB `cursorDiskKV` `agentKv:blob:{hex}` (base64) | Global DB `cursorDiskKV` `agentKv:blob:{hex}` (binary) | No | Validated base64 round-trip; continuation still requires app-level verification |
+| `transcript` | `~/.cursor/projects/{sanitized}/agent-transcripts/{id}.txt` | Same native path if directory exists | No | Restored atomically if dir exists and no conflicting file; never creates arbitrary dirs |
+| Workspace registration | Global `composer.composerHeaders` / workspace `composer.composerData` | Global `composer.composerHeaders` (3.0+) + workspace `composer.composerData` | N/A | Required for sidebar discovery |
 
 ## Checkpoint Data
 

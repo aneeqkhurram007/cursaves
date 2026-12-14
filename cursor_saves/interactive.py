@@ -143,9 +143,10 @@ def select_conversations(
     choices = []
     for c in conversations:
         name = c.get("name", "Untitled")
-        msgs = c.get("messageCount", 0)
+        count = c.get("messageCount", 0)
+        metric = c.get("metric", "bubbles")
         last = (c.get("lastUpdated", "") or "")[:16]
-        display = f"{name:<38} {msgs:>4} msgs  {last}"
+        display = f"{name:<38} {count:>4} {metric:<7} {last}"
         choices.append({
             "name": display,
             "composerId": c["id"],
@@ -186,12 +187,13 @@ def select_purge_chats(
         name = c.get("name") or "(unnamed)"
         if len(name) > 30:
             name = name[:27] + "..."
-        msgs = c["messageCount"]
+        count = c.get("bubbleCount") or c.get("messageCount", 0)
+        metric = "bubbles" if c.get("bubbleCount", 0) > 0 else "headers"
         keys = c["keyCount"]
         ws = c["workspace_label"]
         if len(ws) > 18:
             ws = ws[:15] + "..."
-        display = f"{ws:<18} │ {name:<32} {msgs:>4} msgs  {keys:>5} keys"
+        display = f"{ws:<18} │ {name:<32} {count:>4} {metric:<7} {keys:>5} keys"
         choices.append({
             "name": display,
             "composerId": c["composerId"],
@@ -224,11 +226,12 @@ def select_snapshots(
         name = s.get("name", "Untitled")
         if len(name) > 34:
             name = name[:31] + "..."
-        msgs = s.get("msgs", 0)
+        count = s.get("msgs", 0)
+        metric = s.get("metric", "bubbles")
         source = s.get("source", "unknown")
         if len(source) > 14:
             source = source[:11] + "..."
-        display = f"{name:<36} {msgs:>4} msgs  from {source}"
+        display = f"{name:<36} {count:>4} {metric:<7} from {source}"
         choices.append({
             "name": display,
             "_snapshot": s,

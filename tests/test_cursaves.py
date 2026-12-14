@@ -1,0 +1,797 @@
+"""Regression and integration tests for cursaves compatibility and safe sync.
+
+All tests run exclusively against temporary directories and temporary SQLite
+databases; no real user profile or Cursor/Grok Build database is ever accessed.
+"""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from cursor_saves import content, db, export, importer, paths
+
+
+def _create_empty_vscdb(db_path: Path) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE, value BLOB)")
+    conn.execute("CREATE TABLE IF NOT EXISTS cursorDiskKV (key TEXT UNIQUE, value BLOB)")
+    conn.commit()
+    conn.close()
+
+
+def _make_protobuf_conversation_state(blob_ids_hex: list[str]) -> str:
+    """Build a synthetic '~' + base64 protobuf payload referencing 32-byte blob IDs."""
+    chunks = bytearray()
+    for idx, hex_id in enumerate(blob_ids_hex):
+        raw_id = bytes.fromhex(hex_id)
+        assert len(raw_id) == 32
+        # Field number 1, wire type 2 => tag = (1 << 3) | 2 = 0x0A, length = 32 (0x20)
+        field_num = 1 if idx % 2 == 0 else 8
+        tag = (field_num << 3) | 2
+        chunks.append(tag)
+        chunks.append(32)
+        chunks.extend(raw_id)
+    return "~" + base64.b64encode(bytes(chunks)).decode("ascii")
+
+
+class TempCursorEnv:
+    """Context manager providing isolated temporary global DB, workspace dir,
+    snapshots dir, and projects/transcripts dir with monkeypatched paths.*."""
+
+    def __init__(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="cursaves-test-")
+        self.root = Path(self._tmp.name)
+        self.user_dir = self.root / "Cursor" / "User"
+        self.global_db = self.user_dir / "globalStorage" / "state.vscdb"
+        self.ws_storage = self.user_dir / "workspaceStorage"
+        self.sync_dir = self.root / "sync"
+        self.snapshots_dir = self.sync_dir / "snapshots"
+        self.projects_dir = self.root / "dot_cursor" / "projects"
+
+        _create_empty_vscdb(self.global_db)
+        self.ws_storage.mkdir(parents=True, exist_ok=True)
+        self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+        self.projects_dir.mkdir(parents=True, exist_ok=True)
+
+        self._patches = [
+            mock.patch.object(paths, "get_cursor_user_dir", return_value=self.user_dir),
+            mock.patch.object(paths, "get_global_db_path", return_value=self.global_db),
+            mock.patch.object(paths, "get_workspace_storage_dir", return_value=self.ws_storage),
+            mock.patch.object(paths, "get_sync_dir", return_value=self.sync_dir),
+            mock.patch.object(paths, "get_snapshots_dir", return_value=self.snapshots_dir),
+            mock.patch.object(paths, "get_cursor_projects_dir", return_value=self.projects_dir),
+        ]
+
+    def __enter__(self) -> "TempCursorEnv":
+        paths.invalidate_headers_cache()
+        for p in self._patches:
+            p.start()
+        return self
+
+    def __exit__(self, *args) -> None:
+        for p in reversed(self._patches):
+            p.stop()
+        paths.invalidate_headers_cache()
+        self._tmp.cleanup()
+
+    def create_workspace(self, ws_hash: str, project_path: str, migrated: bool = True) -> Path:
+        ws_dir = self.ws_storage / ws_hash
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        (ws_dir / "workspace.json").write_text(
+            json.dumps({"folder": f"file://{project_path}"}), encoding="utf-8"
+        )
+        ws_db = ws_dir / "state.vscdb"
+        _create_empty_vscdb(ws_db)
+        with db.CursorDB(ws_db) as cdb:
+            if migrated:
+                cdb.write_json(
+                    "composer.composerData",
+                    {"selectedComposerIds": [], "hasMigratedComposerData": True},
+                    table="ItemTable",
+                )
+            else:
+                cdb.write_json(
+                    "composer.composerData",
+                    {"allComposers": [], "selectedComposerIds": []},
+                    table="ItemTable",
+                )
+        return ws_dir
+
+    def write_snapshot(self, snapshot: dict, name: str = "snap.json.gz") -> Path:
+        path = self.snapshots_dir / "test-project" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if name.endswith(".gz"):
+            with gzip.open(path, "wt", encoding="utf-8") as f:
+                json.dump(snapshot, f)
+        else:
+            path.write_text(json.dumps(snapshot), encoding="utf-8")
+        return path
+
+
+def _base_snapshot(
+    composer_id: str = "11111111-1111-1111-1111-111111111111",
+    version: int = 3,
+    name: str = "Test Chat",
+    headers: list | None = None,
+    bubbles: dict | None = None,
+    checkpoints: dict | None = None,
+    message_contexts: dict | None = None,
+    content_blobs: dict | None = None,
+    agent_blobs: dict | None = None,
+    transcript: str | None = None,
+    source_path: str = "/home/ubuntu/Projects/demo",
+    conversation_map: dict | None = None,
+    conversation_state: str = "",
+) -> dict:
+    cd: dict = {
+        "composerId": composer_id,
+        "name": name,
+        "createdAt": 1730000000000,
+        "lastUpdatedAt": 1730000005000,
+        "unifiedMode": "agent",
+        "fullConversationHeadersOnly": [] if headers is None else headers,
+    }
+    if conversation_map is not None:
+        cd["conversationMap"] = conversation_map
+    if conversation_state:
+        cd["conversationState"] = conversation_state
+
+    return {
+        "version": version,
+        "exportedAt": "2026-12-14T10:00:00+00:00",
+        "sourceMachine": "test-host",
+        "sourceHost": None,
+        "sourceProjectPath": source_path,
+        "projectIdentifier": "test-project",
+        "composerId": composer_id,
+        "composerData": cd,
+        "contentBlobs": {} if content_blobs is None else content_blobs,
+        "bubbleEntries": {} if bubbles is None else bubbles,
+        "checkpoints": {} if checkpoints is None else checkpoints,
+        "agentBlobs": {} if agent_blobs is None else agent_blobs,
+        "transcript": transcript,
+        "messageContexts": {} if message_contexts is None else message_contexts,
+    }
+
+
+class TestContentSummaryAndMetadata(unittest.TestCase):
+    """Tests for content metrics, sidecar generation/reading, and 192/184 regression."""
+
+    def test_01_current_format_192_bubbles_184_agent_blobs_empty_headers(self):
+        """Regression fixture: empty headers, 192 synthetic bubbles, 184 synthetic agent blobs."""
+        cid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        bubbles = {
+            f"bubble-{i:03d}": {"bubbleId": f"bubble-{i:03d}", "type": 1 if i % 2 == 0 else 2, "text": f"msg {i}"}
+            for i in range(192)
+        }
+        blob_ids = [f"{i:064x}" for i in range(184)]
+        raw_blobs = {bid: bytes([i % 256, (i * 7) % 256, 0x00, 0xFF]) for i, bid in enumerate(blob_ids)}
+        agent_blobs_b64 = {bid: base64.b64encode(raw).decode("ascii") for bid, raw in raw_blobs.items()}
+        conv_state = _make_protobuf_conversation_state(blob_ids)
+
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws192", "/Users/dev/demo")
+            snap = _base_snapshot(
+                composer_id=cid,
+                name="Large Bubble-Only Session",
+                headers=[],
+                bubbles=bubbles,
+                agent_blobs=agent_blobs_b64,
+                source_path="/home/ubuntu/demo",
+                conversation_state=conv_state,
+            )
+            saved_path = export.save_snapshot(snap, env.snapshots_dir)
+
+            # Metadata must report 192 bubbles, 0 headers, hasConversationContent=True
+            meta = importer.read_snapshot_meta(saved_path)
+            self.assertEqual(meta["bubbleCount"], 192)
+            self.assertEqual(meta["headerCount"], 0)
+            self.assertEqual(meta["messageCount"], 192)
+            self.assertTrue(meta["hasConversationContent"])
+
+            # Import must succeed and write all 192 bubbles + 184 agent blobs byte-for-byte
+            ok = importer.import_snapshot(saved_path, "/Users/dev/demo", target_workspace_dir=ws_dir)
+            self.assertTrue(ok)
+
+            with db.CursorDB(env.global_db) as cdb:
+                local_summary = content.summarize_local_content(cdb, cid)
+                self.assertEqual(local_summary.bubble_count, 192)
+                self.assertEqual(local_summary.header_count, 0)
+                self.assertTrue(local_summary.has_conversation_content)
+                for bid, expected in raw_blobs.items():
+                    self.assertEqual(
+                        cdb.get_item_binary(f"agentKv:blob:{bid}", table="cursorDiskKV"),
+                        expected,
+                    )
+
+            # Re-export from the imported DB must preserve all 192 bubbles and 184 blobs
+            re_exported = export.export_conversation("/Users/dev/demo", cid)
+            self.assertIsNotNone(re_exported)
+            self.assertEqual(len(re_exported["bubbleEntries"]), 192)
+            self.assertEqual(len(re_exported["agentBlobs"]), 184)
+
+    def test_02_metadata_generation_does_not_report_zero_and_excludes_blobs_checkpoints(self):
+        """Agent blobs and checkpoints alone must never be counted as conversation messages."""
+        snap_bubbles = _base_snapshot(
+            headers=[],
+            bubbles={"b1": {"text": "hi"}, "b2": {"text": "hello"}},
+            checkpoints={"cp1": {"files": []}},
+            agent_blobs={"0" * 64: base64.b64encode(b"abc").decode("ascii")},
+        )
+        meta = content.build_snapshot_metadata(snap_bubbles)
+        self.assertEqual(meta["bubbleCount"], 2)
+        self.assertEqual(meta["headerCount"], 0)
+        self.assertEqual(meta["messageCount"], 2)
+        self.assertTrue(meta["hasConversationContent"])
+
+        snap_only_blobs = _base_snapshot(
+            headers=[],
+            bubbles={},
+            checkpoints={"cp1": {"files": []}},
+            agent_blobs={"0" * 64: base64.b64encode(b"abc").decode("ascii")},
+        )
+        summary = content.summarize_snapshot_content(snap_only_blobs)
+        self.assertEqual(summary.bubble_count, 0)
+        self.assertEqual(summary.header_count, 0)
+        self.assertFalse(summary.has_conversation_content)
+
+    def test_03_metadata_reading_old_and_new_sidecars(self):
+        """Old sidecars (legacy non-zero, stale zero-count bubble-only) and new sidecars all read properly."""
+        with TempCursorEnv() as env:
+            # New sidecar
+            cid_new = "22222222-2222-2222-2222-222222222222"
+            snap_new = _base_snapshot(composer_id=cid_new, headers=[], bubbles={"b1": {"text": "a"}})
+            p_new = export.save_snapshot(snap_new, env.snapshots_dir)
+            meta_new = importer.read_snapshot_meta(p_new)
+            self.assertEqual(meta_new["bubbleCount"], 1)
+            self.assertEqual(content.metadata_primary_count(meta_new), 1)
+            self.assertEqual(content.metadata_metric_label(meta_new), "bubbles")
+
+            # Old sidecar with non-zero messageCount (legacy header-based)
+            cid_old = "33333333-3333-3333-3333-333333333333"
+            snap_old = _base_snapshot(
+                composer_id=cid_old,
+                headers=[{"bubbleId": "h1", "type": 1}, {"bubbleId": "h2", "type": 2}],
+                bubbles={},
+            )
+            p_old = env.write_snapshot(snap_old, f"{cid_old}.json.gz")
+            old_sidecar = {
+                "composerId": cid_old,
+                "name": "Old Chat",
+                "messageCount": 2,
+                "exportedAt": "2026-01-01T00:00:00+00:00",
+                "sourceMachine": "old-mac",
+                "sourceProjectPath": "/Users/a/proj",
+                "projectIdentifier": "test-project",
+                "version": 2,
+            }
+            (p_old.parent / f"{cid_old}.meta.json").write_text(json.dumps(old_sidecar))
+            meta_old = importer.read_snapshot_meta(p_old)
+            self.assertEqual(content.metadata_primary_count(meta_old), 2)
+            self.assertEqual(content.metadata_metric_label(meta_old), "msgs")
+
+            # Stale old sidecar with messageCount=0 for a bubble-only snapshot -> must recompute!
+            cid_stale = "44444444-4444-4444-4444-444444444444"
+            snap_stale = _base_snapshot(
+                composer_id=cid_stale,
+                headers=[],
+                bubbles={"b1": {"text": "one"}, "b2": {"text": "two"}, "b3": {"text": "three"}},
+            )
+            p_stale = env.write_snapshot(snap_stale, f"{cid_stale}.json.gz")
+            stale_sidecar = {
+                "composerId": cid_stale,
+                "name": "Stale Sidecar Chat",
+                "messageCount": 0,
+                "version": 3,
+            }
+            (p_stale.parent / f"{cid_stale}.meta.json").write_text(json.dumps(stale_sidecar))
+            meta_recomputed = importer.read_snapshot_meta(p_stale)
+            self.assertEqual(meta_recomputed["bubbleCount"], 3)
+            self.assertEqual(content.metadata_primary_count(meta_recomputed), 3)
+
+    def test_04_fallback_metadata_when_no_sidecar(self):
+        """Missing .meta.json falls back to reading snapshot and computing bubbleCount."""
+        with TempCursorEnv() as env:
+            cid = "55555555-5555-5555-5555-555555555555"
+            snap = _base_snapshot(
+                composer_id=cid,
+                headers=[],
+                bubbles={"b1": {"text": "x"}, "b2": {"text": "y"}},
+            )
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+            self.assertFalse((p.parent / f"{cid}.meta.json").exists())
+            meta = importer.read_snapshot_meta(p)
+            self.assertEqual(meta["composerId"], cid)
+            self.assertEqual(meta["bubbleCount"], 2)
+            self.assertEqual(meta["headerCount"], 0)
+            self.assertTrue(meta["hasConversationContent"])
+
+
+class TestEmptyGuardAndLegacyVersions(unittest.TestCase):
+    """Tests 5, 6, 7, 8, 24: empty guards, bubble-only, header-only, and v1/v2 compatibility."""
+
+    def test_05_empty_named_conversation_is_skipped(self):
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws5", "/tmp/proj")
+            cid = "66666666-6666-6666-6666-666666666661"
+            snap = _base_snapshot(composer_id=cid, name="Named Empty Stub", headers=[], bubbles={})
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+            ok = importer.import_snapshot(p, "/tmp/proj", target_workspace_dir=ws_dir)
+            self.assertTrue(ok)
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertIsNone(cdb.get_json(f"composerData:{cid}"))
+
+    def test_06_empty_unnamed_conversation_is_skipped(self):
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws6", "/tmp/proj")
+            cid = "66666666-6666-6666-6666-666666666662"
+            snap = _base_snapshot(composer_id=cid, name="", headers=[], bubbles={})
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+            ok = importer.import_snapshot(p, "/tmp/proj", target_workspace_dir=ws_dir)
+            self.assertTrue(ok)
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertIsNone(cdb.get_json(f"composerData:{cid}"))
+
+    def test_07_bubble_only_conversation_with_empty_headers_is_imported(self):
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws7", "/tmp/proj")
+            cid = "66666666-6666-6666-6666-666666666663"
+            snap = _base_snapshot(
+                composer_id=cid,
+                name="",  # Even unnamed with empty headers must import if bubbles exist!
+                headers=[],
+                bubbles={"b1": {"text": "user prompt"}, "b2": {"text": "assistant reply"}},
+            )
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+            ok = importer.import_snapshot(p, "/tmp/proj", target_workspace_dir=ws_dir)
+            self.assertTrue(ok)
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertIsNotNone(cdb.get_json(f"composerData:{cid}"))
+                self.assertEqual(len(cdb.list_keys(f"bubbleId:{cid}:")), 2)
+
+    def test_08_header_only_legacy_conversation_is_imported(self):
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws8", "/tmp/proj")
+            cid = "66666666-6666-6666-6666-666666666664"
+            snap = _base_snapshot(
+                composer_id=cid,
+                version=2,
+                name="Legacy Header Chat",
+                headers=[{"bubbleId": "h1", "type": 1}, {"bubbleId": "h2", "type": 2}],
+                bubbles={},
+                conversation_map={"h1": {"text": "hello"}, "h2": {"text": "world"}},
+            )
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+            ok = importer.import_snapshot(p, "/tmp/proj", target_workspace_dir=ws_dir)
+            self.assertTrue(ok)
+            with db.CursorDB(env.global_db) as cdb:
+                cd = cdb.get_json(f"composerData:{cid}")
+                self.assertIsNotNone(cd)
+                self.assertEqual(len(cd["fullConversationHeadersOnly"]), 2)
+
+    def test_24_older_snapshot_versions_v1_and_v2_remain_importable(self):
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws24", "/tmp/proj")
+            for ver, cid in ((1, "77777777-7777-7777-7777-777777777771"), (2, "77777777-7777-7777-7777-777777777772")):
+                snap = {
+                    "version": ver,
+                    "exportedAt": "2025-12-01T00:00:00+00:00",
+                    "sourceMachine": "old-machine",
+                    "sourceProjectPath": "/tmp/proj",
+                    "composerId": cid,
+                    "composerData": {
+                        "composerId": cid,
+                        "name": f"v{ver} chat",
+                        "fullConversationHeadersOnly": [{"bubbleId": "m1", "type": 1}],
+                        "conversationMap": {"m1": {"text": f"from v{ver}"}},
+                    },
+                    "contentBlobs": {},
+                }
+                p = env.write_snapshot(snap, f"{cid}.json")
+                ok = importer.import_snapshot(p, "/tmp/proj", target_workspace_dir=ws_dir)
+                self.assertTrue(ok, f"v{ver} snapshot should remain importable")
+                with db.CursorDB(env.global_db) as cdb:
+                    self.assertIsNotNone(cdb.get_json(f"composerData:{cid}"))
+
+
+class TestConflictDetection(unittest.TestCase):
+    """Tests 9–15: content-based conflict detection and safe refusal."""
+
+    def _seed_local(
+        self,
+        env: TempCursorEnv,
+        cid: str,
+        bubbles: dict[str, dict],
+        headers: list[dict] | None = None,
+        conversation_map: dict | None = None,
+        name: str = "Local Chat",
+    ) -> None:
+        cd: dict = {
+            "composerId": cid,
+            "name": name,
+            "fullConversationHeadersOnly": headers or [],
+        }
+        if conversation_map is not None:
+            cd["conversationMap"] = conversation_map
+        items: list[tuple[str, str]] = [
+            (f"composerData:{cid}", json.dumps(cd, separators=(",", ":"))),
+        ]
+        for bid, bval in bubbles.items():
+            items.append((f"bubbleId:{cid}:{bid}", json.dumps(bval, separators=(",", ":"))))
+        with db.CursorDB(env.global_db) as cdb:
+            cdb.write_batch(items)
+
+    def test_09_identical_bubble_ids_and_payloads(self):
+        cid = "88888888-8888-8888-8888-888888888801"
+        bubbles = {"b1": {"text": "one"}, "b2": {"text": "two"}}
+        with TempCursorEnv() as env:
+            self._seed_local(env, cid, bubbles)
+            status = importer._check_conflict(
+                env.global_db, cid, set(bubbles.keys()), set(), incoming_bubbles=bubbles
+            )
+            self.assertEqual(status, "identical")
+
+    def test_10_local_strict_superset(self):
+        cid = "88888888-8888-8888-8888-888888888802"
+        local_bubbles = {"b1": {"text": "one"}, "b2": {"text": "two"}, "b3": {"text": "three"}}
+        inc_bubbles = {"b1": {"text": "one"}, "b2": {"text": "two"}}
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws10", "/tmp/proj")
+            self._seed_local(env, cid, local_bubbles)
+            status = importer._check_conflict(
+                env.global_db, cid, set(inc_bubbles.keys()), set(), incoming_bubbles=inc_bubbles
+            )
+            self.assertEqual(status, "local_ahead")
+
+            # import_snapshot must skip and leave b3 intact
+            snap = _base_snapshot(composer_id=cid, bubbles=inc_bubbles, source_path="/tmp/proj")
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+            self.assertTrue(importer.import_snapshot(p, "/tmp/proj", target_workspace_dir=ws_dir))
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertIsNotNone(cdb.get_json(f"bubbleId:{cid}:b3"))
+
+    def test_11_incoming_strict_superset(self):
+        cid = "88888888-8888-8888-8888-888888888803"
+        local_bubbles = {"b1": {"text": "one"}}
+        inc_bubbles = {"b1": {"text": "one"}, "b2": {"text": "two"}}
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws11", "/tmp/proj")
+            self._seed_local(env, cid, local_bubbles)
+            status = importer._check_conflict(
+                env.global_db, cid, set(inc_bubbles.keys()), set(), incoming_bubbles=inc_bubbles
+            )
+            self.assertEqual(status, "incoming_newer")
+
+            snap = _base_snapshot(composer_id=cid, bubbles=inc_bubbles, source_path="/tmp/proj")
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+            self.assertTrue(importer.import_snapshot(p, "/tmp/proj", target_workspace_dir=ws_dir))
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertEqual(cdb.get_json(f"bubbleId:{cid}:b2"), {"text": "two"})
+
+    def test_12_divergent_bubble_id_sets_refused_and_local_preserved(self):
+        cid = "88888888-8888-8888-8888-888888888804"
+        local_bubbles = {"b1": {"text": "shared"}, "b_local": {"text": "local branch"}}
+        inc_bubbles = {"b1": {"text": "shared"}, "b_remote": {"text": "remote branch"}}
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws12", "/tmp/proj")
+            self._seed_local(env, cid, local_bubbles)
+            status = importer._check_conflict(
+                env.global_db, cid, set(inc_bubbles.keys()), set(), incoming_bubbles=inc_bubbles
+            )
+            self.assertEqual(status, "diverged")
+
+            snap = _base_snapshot(composer_id=cid, bubbles=inc_bubbles, source_path="/tmp/proj")
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+            # Refused (False), local left completely untouched
+            self.assertFalse(importer.import_snapshot(p, "/tmp/proj", target_workspace_dir=ws_dir))
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertIsNotNone(cdb.get_json(f"bubbleId:{cid}:b_local"))
+                self.assertIsNone(cdb.get_json(f"bubbleId:{cid}:b_remote"))
+
+    def test_13_equal_counts_but_different_ids_is_diverged(self):
+        cid = "88888888-8888-8888-8888-888888888805"
+        local_bubbles = {"b1": {"text": "a"}, "b2": {"text": "b"}}
+        inc_bubbles = {"b1": {"text": "a"}, "b3": {"text": "c"}}
+        with TempCursorEnv() as env:
+            self._seed_local(env, cid, local_bubbles)
+            status = importer._check_conflict(
+                env.global_db, cid, set(inc_bubbles.keys()), set(), incoming_bubbles=inc_bubbles
+            )
+            self.assertEqual(status, "diverged")
+
+    def test_14_same_ids_but_conflicting_bubble_payloads_is_diverged(self):
+        cid = "88888888-8888-8888-8888-888888888806"
+        local_bubbles = {"b1": {"text": "original version"}}
+        inc_bubbles = {"b1": {"text": "edited conflicting version"}}
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws14", "/tmp/proj")
+            self._seed_local(env, cid, local_bubbles)
+            status = importer._check_conflict(
+                env.global_db, cid, set(inc_bubbles.keys()), set(), incoming_bubbles=inc_bubbles
+            )
+            self.assertEqual(status, "diverged")
+
+            snap = _base_snapshot(composer_id=cid, bubbles=inc_bubbles, source_path="/tmp/proj")
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+            self.assertFalse(importer.import_snapshot(p, "/tmp/proj", target_workspace_dir=ws_dir))
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertEqual(cdb.get_json(f"bubbleId:{cid}:b1"), {"text": "original version"})
+
+    def test_15_empty_incoming_bubble_ids_with_content_elsewhere_and_both_empty_ambiguous(self):
+        cid = "88888888-8888-8888-8888-888888888807"
+        with TempCursorEnv() as env:
+            # Local has bubbles {b1}, incoming has empty bubble_ids but header {h_new} -> diverged (NOT local_ahead!)
+            self._seed_local(env, cid, {"b1": {"text": "local"}})
+            status = importer._check_conflict(
+                env.global_db,
+                cid,
+                incoming_bubble_ids=set(),
+                incoming_header_ids={"h_new"},
+            )
+            self.assertEqual(status, "diverged")
+
+            # Both bubble IDs and header IDs empty -> ambiguous (never "identical"!)
+            cid2 = "88888888-8888-8888-8888-888888888808"
+            self._seed_local(env, cid2, {}, headers=[])
+            status2 = importer._check_conflict(
+                env.global_db,
+                cid2,
+                incoming_bubble_ids=set(),
+                incoming_header_ids=set(),
+            )
+            self.assertEqual(status2, "ambiguous")
+
+
+class TestRoundTripsAndTranscriptAndPathRewriting(unittest.TestCase):
+    """Tests 16–23: round-trips, transcripts, path rewriting, malformed input, and failure safety."""
+
+    def test_16_17_18_19_round_trips_and_isolation(self):
+        """Agent blobs, checkpoints, message contexts, and content blobs round-trip cleanly without touching unrelated keys."""
+        cid = "99999999-9999-9999-9999-999999999901"
+        other_cid = "99999999-9999-9999-9999-999999999999"
+        blob_hex = "ab" * 32
+        other_blob_hex = "cd" * 32
+        raw_blob = bytes(range(256))
+
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws16", "/Users/dev/target-proj")
+            # Seed unrelated records that must not be touched
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_batch([
+                    (f"agentKv:blob:{other_blob_hex}", b"untouched-blob"),
+                    (f"checkpointId:{other_cid}:cp0", json.dumps({"files": ["keep"]})),
+                ])
+
+            snap = _base_snapshot(
+                composer_id=cid,
+                headers=[],
+                bubbles={"b1": {"text": "hello", "uri": "/home/ubuntu/src-proj/app.py"}},
+                checkpoints={
+                    "cp1": {
+                        "files": [{"uri": {"path": "/home/ubuntu/src-proj/app.py"}}],
+                        "nonExistentFiles": [],
+                    }
+                },
+                message_contexts={
+                    "ctx1": {"attachedFile": "/home/ubuntu/src-proj/README.md", "diff": "+line"}
+                },
+                content_blobs={"hash123": "full file content blob"},
+                agent_blobs={blob_hex: base64.b64encode(raw_blob).decode("ascii")},
+                source_path="/home/ubuntu/src-proj",
+                conversation_state=_make_protobuf_conversation_state([blob_hex]),
+            )
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+            ok = importer.import_snapshot(p, "/Users/dev/target-proj", target_workspace_dir=ws_dir)
+            self.assertTrue(ok)
+
+            with db.CursorDB(env.global_db) as cdb:
+                # Agent blob byte-for-byte + unrelated blob preserved
+                self.assertEqual(cdb.get_item_binary(f"agentKv:blob:{blob_hex}", table="cursorDiskKV"), raw_blob)
+                self.assertEqual(cdb.get_item_binary(f"agentKv:blob:{other_blob_hex}", table="cursorDiskKV"), b"untouched-blob")
+                # Checkpoint rewritten + unrelated checkpoint preserved
+                cp = cdb.get_json(f"checkpointId:{cid}:cp1")
+                self.assertEqual(cp["files"][0]["uri"]["path"], "/Users/dev/target-proj/app.py")
+                self.assertEqual(cdb.get_json(f"checkpointId:{other_cid}:cp0"), {"files": ["keep"]})
+                # Message context rewritten
+                ctx = cdb.get_json(f"messageRequestContext:{cid}:ctx1")
+                self.assertEqual(ctx["attachedFile"], "/Users/dev/target-proj/README.md")
+                # Content blob preserved
+                self.assertEqual(cdb.get_disk_kv("composer.content.hash123"), "full file content blob")
+
+    def test_20_transcript_restore_and_conflict_handling(self):
+        """Test absent transcript, missing native dir, valid restore, identical, and conflicting transcript."""
+        target_proj = "/Users/dev/my-app"
+        sanitized = paths.sanitize_project_path(target_proj)
+
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws20", target_proj)
+
+            # 1. Absent transcript -> succeeds, nothing written
+            cid1 = "aaaaaaaa-0000-0000-0000-000000000001"
+            p1 = env.write_snapshot(
+                _base_snapshot(composer_id=cid1, bubbles={"b1": {"text": "a"}}, transcript=None, source_path=target_proj),
+                f"{cid1}.json.gz",
+            )
+            self.assertTrue(importer.import_snapshot(p1, target_proj, target_workspace_dir=ws_dir))
+
+            # 2. Valid transcript, but native transcript dir does NOT exist -> does NOT create dir, still succeeds
+            cid2 = "aaaaaaaa-0000-0000-0000-000000000002"
+            transcript_dir = env.projects_dir / sanitized / "agent-transcripts"
+            self.assertFalse(transcript_dir.exists())
+            p2 = env.write_snapshot(
+                _base_snapshot(composer_id=cid2, bubbles={"b1": {"text": "b"}}, transcript="user: hi\n", source_path=target_proj),
+                f"{cid2}.json.gz",
+            )
+            self.assertTrue(importer.import_snapshot(p2, target_proj, target_workspace_dir=ws_dir))
+            self.assertFalse(transcript_dir.exists())
+
+            # 3. Native transcript dir exists -> restores atomically
+            transcript_dir.mkdir(parents=True, exist_ok=True)
+            cid3 = "aaaaaaaa-0000-0000-0000-000000000003"
+            p3 = env.write_snapshot(
+                _base_snapshot(composer_id=cid3, bubbles={"b1": {"text": "c"}}, transcript="user: hello\nassistant: hi\n", source_path=target_proj),
+                f"{cid3}.json.gz",
+            )
+            self.assertTrue(importer.import_snapshot(p3, target_proj, target_workspace_dir=ws_dir))
+            t3 = transcript_dir / f"{cid3}.txt"
+            self.assertTrue(t3.exists())
+            self.assertEqual(t3.read_text(encoding="utf-8"), "user: hello\nassistant: hi\n")
+
+            # 4. Existing identical transcript -> succeeds cleanly
+            ok_ident, status_ident = importer._restore_transcript(cid3, "user: hello\nassistant: hi\n", target_proj)
+            self.assertTrue(ok_ident)
+            self.assertEqual(status_ident, "identical")
+
+            # 5. Existing conflicting transcript -> fails safely, existing file untouched!
+            cid4 = "aaaaaaaa-0000-0000-0000-000000000004"
+            t4 = transcript_dir / f"{cid4}.txt"
+            t4.write_text("local existing transcript", encoding="utf-8")
+            p4 = env.write_snapshot(
+                _base_snapshot(composer_id=cid4, bubbles={"b1": {"text": "d"}}, transcript="different incoming transcript", source_path=target_proj),
+                f"{cid4}.json.gz",
+            )
+            self.assertFalse(importer.import_snapshot(p4, target_proj, target_workspace_dir=ws_dir))
+            self.assertEqual(t4.read_text(encoding="utf-8"), "local existing transcript")
+
+    def test_21_path_rewriting_windows_wsl_macos_and_boundaries(self):
+        """Explicit source->target mapping across Windows, WSL, macOS without substring corruption."""
+        # WSL -> macOS
+        data_wsl = {
+            "exact": "/home/ubuntu/Projects/app",
+            "sub": "/home/ubuntu/Projects/app/src/main.py",
+            "uri": "file:///home/ubuntu/Projects/app/src/main.py",
+            "remote": "vscode-remote://wsl%2Bubuntu/home/ubuntu/Projects/app/src/main.py",
+            "sibling": "/home/ubuntu/Projects/app-v2/src/main.py",
+            "prose": "See /home/ubuntu/Projects/app for notes",
+            "conversationState": "~should-never-touch-/home/ubuntu/Projects/app",
+        }
+        out_mac = importer.rewrite_paths(data_wsl, "/home/ubuntu/Projects/app", "/Users/aneeq/Projects/app")
+        self.assertEqual(out_mac["exact"], "/Users/aneeq/Projects/app")
+        self.assertEqual(out_mac["sub"], "/Users/aneeq/Projects/app/src/main.py")
+        self.assertEqual(out_mac["uri"], "file:///Users/aneeq/Projects/app/src/main.py")
+        self.assertEqual(out_mac["remote"], "vscode-remote://wsl%2Bubuntu/Users/aneeq/Projects/app/src/main.py")
+        self.assertEqual(out_mac["sibling"], "/home/ubuntu/Projects/app-v2/src/main.py")
+        self.assertEqual(out_mac["prose"], "See /home/ubuntu/Projects/app for notes")
+        self.assertEqual(out_mac["conversationState"], "~should-never-touch-/home/ubuntu/Projects/app")
+
+        # Windows -> macOS
+        data_win = {
+            "exact": r"C:\Users\aneeq\Projects\app",
+            "sub": r"C:\Users\aneeq\Projects\app\pkg\mod.py",
+            "uri": "file:///C:/Users/aneeq/Projects/app/pkg/mod.py",
+            "sibling": r"C:\Users\aneeq\Projects\app2\pkg\mod.py",
+        }
+        out_from_win = importer.rewrite_paths(data_win, r"C:\Users\aneeq\Projects\app", "/Users/aneeq/Projects/app")
+        self.assertEqual(out_from_win["exact"], "/Users/aneeq/Projects/app")
+        self.assertEqual(out_from_win["sub"], "/Users/aneeq/Projects/app/pkg/mod.py")
+        self.assertEqual(out_from_win["uri"], "file:///Users/aneeq/Projects/app/pkg/mod.py")
+        self.assertEqual(out_from_win["sibling"], r"C:\Users\aneeq\Projects\app2\pkg\mod.py")
+
+        # macOS -> Windows
+        data_mac = {
+            "exact": "/Users/aneeq/Projects/app",
+            "sub": "/Users/aneeq/Projects/app/pkg/mod.py",
+            "uri": "file:///Users/aneeq/Projects/app/pkg/mod.py",
+        }
+        out_to_win = importer.rewrite_paths(data_mac, "/Users/aneeq/Projects/app", r"C:\Users\aneeq\Projects\app")
+        self.assertEqual(out_to_win["exact"], r"C:\Users\aneeq\Projects\app")
+        self.assertEqual(out_to_win["sub"], r"C:\Users\aneeq\Projects\app\pkg\mod.py")
+        self.assertEqual(out_to_win["uri"], "file:///C:/Users/aneeq/Projects/app/pkg/mod.py")
+
+    def test_22_malformed_snapshot_and_invalid_base64_rejected_before_writes(self):
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws22", "/tmp/proj")
+            cid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1"
+
+            # Invalid base64 in agentBlobs
+            bad_b64_snap = _base_snapshot(
+                composer_id=cid,
+                bubbles={"b1": {"text": "hi"}},
+                agent_blobs={"0" * 64: "!!!not-valid-base64!!!"},
+                source_path="/tmp/proj",
+            )
+            p_bad_b64 = env.write_snapshot(bad_b64_snap, "bad_b64.json.gz")
+            self.assertFalse(importer.import_snapshot(p_bad_b64, "/tmp/proj", target_workspace_dir=ws_dir))
+
+            # Malformed bubbleEntries (list instead of dict)
+            bad_type_snap = _base_snapshot(composer_id=cid, source_path="/tmp/proj")
+            bad_type_snap["bubbleEntries"] = ["not", "a", "dict"]
+            p_bad_type = env.write_snapshot(bad_type_snap, "bad_type.json.gz")
+            self.assertFalse(importer.import_snapshot(p_bad_type, "/tmp/proj", target_workspace_dir=ws_dir))
+
+            # Verify NOTHING was written to global DB and no backup was created
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertEqual(cdb.list_keys(), [])
+            backups = list(env.global_db.parent.glob("*.backup_*"))
+            self.assertEqual(backups, [])
+
+    def test_23_failed_import_reports_failure_and_does_not_claim_success(self):
+        """Workspace registration failure or DB write failure must return False."""
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws23", "/tmp/proj")
+            cid = "cccccccc-cccc-cccc-cccc-ccccccccccc1"
+            snap = _base_snapshot(composer_id=cid, bubbles={"b1": {"text": "hi"}}, source_path="/tmp/proj")
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+
+            # Simulate DB write failure mid-transaction -> returns False, nothing written
+            with mock.patch.object(db.CursorDB, "write_batch", side_effect=sqlite3.OperationalError("disk full")):
+                self.assertFalse(importer.import_snapshot(p, "/tmp/proj", target_workspace_dir=ws_dir))
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertIsNone(cdb.get_json(f"composerData:{cid}"))
+
+            # Simulate workspace registration failure -> returns False (never reports success)
+            with mock.patch.object(importer, "_register_in_workspace", side_effect=OSError("ws locked")):
+                self.assertFalse(importer.import_snapshot(p, "/tmp/proj", target_workspace_dir=ws_dir))
+
+
+class TestSyncStatusAndPrefixSafety(unittest.TestCase):
+    """Additional tests for sync status helpers and exact SQLite prefix escaping."""
+
+    def test_sync_and_push_status_use_bubble_counts(self):
+        cid = "dddddddd-dddd-dddd-dddd-ddddddddddd1"
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("ws_sync", "/tmp/proj")
+            snap = _base_snapshot(
+                composer_id=cid,
+                headers=[],
+                bubbles={"b1": {"text": "1"}, "b2": {"text": "2"}},
+                source_path="/tmp/proj",
+            )
+            saved = export.save_snapshot(snap, env.snapshots_dir)
+
+            # Before import: not_local
+            self.assertEqual(importer.get_sync_status_for_snapshot(cid, 2), "not_local")
+
+            # After import: up_to_date
+            self.assertTrue(importer.import_snapshot(saved, "/tmp/proj", target_workspace_dir=ws_dir))
+            self.assertEqual(importer.get_sync_status_for_snapshot(cid, 2), "up_to_date")
+            self.assertEqual(importer.get_push_status_for_conversation(cid, "test-project"), "up_to_date")
+
+            # Add one more local bubble -> local_ahead
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_json(f"bubbleId:{cid}:b3", {"text": "3"})
+            self.assertEqual(importer.get_sync_status_for_snapshot(cid, 2), "local_ahead")
+            self.assertEqual(importer.get_push_status_for_conversation(cid, "test-project"), "local_ahead")
+
+    def test_exact_prefix_escaping_for_underscores_in_composer_id(self):
+        """Subagent IDs like task-toolu_123 must not match task-tooluX123 via SQLite LIKE '_' wildcard."""
+        with TempCursorEnv() as env:
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_json("bubbleId:task-toolu_123:b1", {"text": "real"})
+                cdb.write_json("bubbleId:task-tooluX123:b1", {"text": "other"})
+
+            with db.CursorDB(env.global_db) as cdb:
+                keys = cdb.list_keys("bubbleId:task-toolu_123:")
+                self.assertEqual(keys, ["bubbleId:task-toolu_123:b1"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -106,12 +106,18 @@ class CursorDB:
         return self.get_item(key, table="cursorDiskKV")
 
     def list_keys(self, prefix: str = "", table: str = "cursorDiskKV") -> list[str]:
-        """List all keys in a table, optionally filtered by prefix."""
+        """List all keys in a table, optionally filtered by exact prefix."""
         conn = self._ensure_read_copy()
         try:
             if prefix:
+                escaped = (
+                    prefix.replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                )
                 rows = conn.execute(
-                    f"SELECT key FROM {table} WHERE key LIKE ?", (prefix + "%",)
+                    f"SELECT key FROM {table} WHERE key LIKE ? ESCAPE '\\'",
+                    (escaped + "%",),
                 ).fetchall()
             else:
                 rows = conn.execute(f"SELECT key FROM {table}").fetchall()
@@ -186,22 +192,27 @@ class CursorDB:
         """Write a JSON value to the ORIGINAL database."""
         self.write_item(key, json.dumps(data, separators=(",", ":")), table=table)
 
-    def write_batch(self, items: list[tuple[str, str]], table: str = "cursorDiskKV"):
+    def write_batch(self, items: list[tuple[str, Any]], table: str = "cursorDiskKV"):
         """Write multiple key-value pairs in a single transaction.
 
-        Much faster than calling write_item() in a loop -- uses one
-        connection and one transaction for all items.
+        Values may be ``str`` or ``bytes`` (e.g., JSON strings and binary agent blobs).
+        Much faster and safer than calling write_item() in a loop -- uses one
+        connection and one atomic transaction for all items.
         """
+        if not items:
+            return
         conn = self._get_write_conn()
-        conn.execute("BEGIN")
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
         try:
             conn.executemany(
                 f"INSERT OR REPLACE INTO {table} (key, value) VALUES (?, ?)",
                 items,
             )
-            conn.execute("COMMIT")
+            conn.commit()
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.rollback()
             raise
 
     def write_json_batch(self, items: list[tuple[str, Any]], table: str = "cursorDiskKV"):

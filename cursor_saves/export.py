@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from . import db, paths
+from . import content, db, paths
 
 
 def get_workspace_conversations(
@@ -242,7 +242,9 @@ def list_conversations(
 ) -> list[dict]:
     """List all conversations for a project with display-friendly info.
 
-    Returns list of dicts with: id, name, date, mode, messageCount.
+    Returns list of dicts with: id, name, date, lastUpdated, mode,
+    bubbleCount, headerCount, messageCount (primary content count for
+    backward compatibility), and metric ('bubbles', 'headers', or 'messages').
     """
     conversations = get_workspace_conversations(project_path, workspace_dir=workspace_dir)
     if not conversations:
@@ -256,11 +258,8 @@ def list_conversations(
         for c in conversations:
             composer_id = c.get("composerId", "unknown")
 
-            msg_count = 0
             conv_data = cdb.get_json(f"composerData:{composer_id}")
-            if conv_data:
-                headers = conv_data.get("fullConversationHeadersOnly", [])
-                msg_count = len(headers)
+            summary = content.summarize_local_content(cdb, composer_id, conv_data)
 
             results.append({
                 "id": composer_id,
@@ -268,7 +267,11 @@ def list_conversations(
                 "date": format_timestamp(c.get("createdAt", 0)),
                 "lastUpdated": format_timestamp(c.get("lastUpdatedAt", c.get("createdAt", 0))),
                 "mode": c.get("unifiedMode", c.get("forceMode", "unknown")),
-                "messageCount": msg_count,
+                "bubbleCount": summary.bubble_count,
+                "headerCount": summary.header_count,
+                "hasConversationContent": summary.has_conversation_content,
+                "metric": summary.primary_metric,
+                "messageCount": summary.primary_count,
             })
 
     return results
@@ -569,22 +572,10 @@ def save_snapshot(snapshot: dict, snapshots_dir: Path) -> Path:
         snapshot_file.write_bytes(compressed)
 
     # Write lightweight metadata sidecar (avoids decompressing for listings)
-    cd = snapshot.get("composerData", {})
     num_shards = 0
     if len(compressed) > SHARD_SIZE_BYTES:
         num_shards = (len(compressed) + SHARD_SIZE_BYTES - 1) // SHARD_SIZE_BYTES
-    meta = {
-        "composerId": composer_id,
-        "name": cd.get("name"),
-        "messageCount": len(cd.get("fullConversationHeadersOnly", [])),
-        "exportedAt": snapshot.get("exportedAt"),
-        "sourceMachine": snapshot.get("sourceMachine"),
-        "sourceHost": snapshot.get("sourceHost"),
-        "sourceProjectPath": snapshot.get("sourceProjectPath"),
-        "projectIdentifier": snapshot.get("projectIdentifier"),
-        "version": snapshot.get("version"),
-        "shardCount": num_shards if num_shards else None,
-    }
+    meta = content.build_snapshot_metadata(snapshot, shard_count=num_shards or None)
     meta_file = project_dir / f"{composer_id}.meta.json"
     meta_file.write_text(json.dumps(meta, indent=2))
 

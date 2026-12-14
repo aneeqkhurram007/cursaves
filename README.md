@@ -280,7 +280,13 @@ Note: "Developer: Reload Window" is not sufficient -- it reloads the renderer bu
 ## Safety
 
 - **Read operations** (`list`, `export`, `checkpoint`, `status`, `watch`) work on a temporary copy of the database. They never touch Cursor's files and are safe to run while Cursor is open.
-- **Write operations** (`import`, `pull`) back up the target database before writing, and refuse to run while Cursor is detected as running. Use `--force` to override (not recommended).
+- **Write operations** (`import`, `pull`) back up the target database before writing, validate snapshot structure and binary blobs before touching disk, perform global DB writes in a single transaction, and refuse to run while Cursor is detected as running. Use `--force` to override (not recommended).
+- **Conflict safety:** Imports compare stable bubble/header IDs and payload hashes rather than relying only on message counts. Divergent or ambiguous local state is never silently overwritten — the local conversation is preserved untouched.
+- **Safe workflow:** Close the target app completely before importing, keep the automatic DB backups, run `pull`/`import`, verify the output, and then reopen the app.
+- **What Git syncs:** The sync repo (`~/.cursaves/`) synchronizes conversation snapshots only — it does **not** synchronize your project working tree, git branches, or uncommitted source files.
+- **What is restored vs. not guaranteed:** Imports restore `composerData`, `bubbleEntries`, `contentBlobs`, `messageContexts`, `checkpoints`, `agentBlobs`, workspace registration, and (when a native transcript directory already exists for the target project) `transcript` files without overwriting conflicting local transcripts. While these records include agent state blobs and checkpoints, native agent continuation depends on the target Cursor / Grok Build version and should be verified directly in the desktop app rather than assumed automatically.
+- **Content metrics (`bubbleCount` vs. `headerCount`):** Newer Cursor / Grok Build databases may leave `composerData.fullConversationHeadersOnly` empty while storing full conversation history in `bubbleId:{composerId}:*` entries (`bubbleEntries`). `cursaves` tracks `bubbleCount` and `headerCount` separately (retaining `messageCount` in `.meta.json` sidecars for backward compatibility with older clients) and treats bubble entries as primary content. Note that individual bubble records do not necessarily map 1:1 to user-visible chat messages.
+- **Platform/version limitations:** Automatic storage path discovery currently supports standard macOS (`~/Library/Application Support/Cursor/User/`) and Linux (`~/.config/Cursor/User/`) locations; Windows native paths and non-standard/custom app data directories are not auto-discovered.
 - Snapshots are self-contained JSON -- even if import goes wrong, you always have the raw data and the backup.
 
 ## Privacy Warning
