@@ -267,6 +267,45 @@ class CursorDB:
         ]
         self.write_batch(serialized, table=table)
 
+    def write_and_delete_batch(
+        self,
+        write_items: list[tuple[str, Any]],
+        delete_keys: list[str],
+        table: str = "cursorDiskKV",
+    ) -> int:
+        """Atomically upsert ``write_items`` and delete exact ``delete_keys`` in one transaction.
+
+        If any statement fails, rolls back the entire transaction so no partial
+        writes or deletions survive. Enforces sandbox containment via ``_get_write_conn()``.
+        Returns the number of deleted rows.
+        """
+        if not write_items and not delete_keys:
+            return 0
+        conn = self._get_write_conn()
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        try:
+            if write_items:
+                conn.executemany(
+                    f"INSERT OR REPLACE INTO {table} (key, value) VALUES (?, ?)",
+                    write_items,
+                )
+            deleted = 0
+            for batch_start in range(0, len(delete_keys), 500):
+                batch = delete_keys[batch_start:batch_start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                cur = conn.execute(
+                    f"DELETE FROM {table} WHERE key IN ({placeholders})",
+                    batch,
+                )
+                deleted += cur.rowcount
+            conn.commit()
+            return deleted
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+
     def delete_keys(self, keys: list[str], table: str = "cursorDiskKV") -> int:
         """Delete multiple keys in a single transaction on the ORIGINAL database.
 

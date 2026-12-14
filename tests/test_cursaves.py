@@ -2329,5 +2329,251 @@ class TestBackupDBIntegrity(unittest.TestCase):
                 conn.close()
 
 
+class TestComposerConvHeadersSync(unittest.TestCase):
+    """Regression tests for composerConvHeaders:{composerId}:{chunk} cache synchronization."""
+
+    def test_missing_headers_added_conservatively_existing_metadata_preserved_and_idempotent(self):
+        cid = "21212121-2121-2121-2121-212121212121"
+        other_cid = "22222222-2222-2222-2222-222222222222"
+        proj = "/Users/dev/conv-headers-app"
+
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("wsch01", proj, migrated=True)
+            existing_b1_header = {
+                "bubbleId": "b1",
+                "type": 1,
+                "serverBubbleId": "srv-1",
+                "grouping": {"groupId": "g-keep"},
+                "contentHeightHint": 142,
+                "customMeta": "preserve-me",
+            }
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_batch([
+                    (f"composerData:{cid}", json.dumps({"composerId": cid, "name": "Chat", "fullConversationHeadersOnly": []})),
+                    (f"bubbleId:{cid}:b1", json.dumps({"type": 1, "text": "hello"})),
+                    (f"composerConvHeaders:{cid}:0000", json.dumps([existing_b1_header])),
+                    # Unrelated conversation chunk that must remain untouched
+                    (f"composerConvHeaders:{other_cid}:0000", json.dumps([{"bubbleId": "other-b1", "type": 1}])),
+                ])
+
+            # Ordinary import (incoming_newer: adds b2 and b3 without --replace-existing)
+            snap = _base_snapshot(
+                composer_id=cid,
+                name="Chat",
+                headers=[],
+                bubbles={
+                    "b1": {"type": 1, "text": "hello"},
+                    "b2": {
+                        "type": 2,
+                        "serverBubbleId": "srv-2",
+                        "createdAt": "2026-12-14T10:00:00Z",
+                        "startedAtMs": 1700000001000,
+                        "completedAtMs": 1700000002000,
+                        "text": "reply",
+                    },
+                    "b3": {"text": "missing type falls back to safe default 2"},
+                },
+                source_path=proj,
+            )
+            snap_path = env.write_snapshot(snap, f"{cid}.json.gz")
+            self.assertTrue(importer.import_snapshot(snap_path, proj, target_workspace_dir=ws_dir))
+
+            with db.CursorDB(env.global_db) as cdb:
+                chunk0 = cdb.get_json(f"composerConvHeaders:{cid}:0000")
+                self.assertEqual(len(chunk0), 3)
+                # Existing entry and all its UI metadata preserved verbatim
+                self.assertEqual(chunk0[0], existing_b1_header)
+                # Missing entry b2 generated conservatively without invented UI metadata
+                self.assertEqual(
+                    chunk0[1],
+                    {
+                        "bubbleId": "b2",
+                        "type": 2,
+                        "serverBubbleId": "srv-2",
+                        "createdAt": "2026-12-14T10:00:00Z",
+                        "startedAtMs": 1700000001000,
+                        "completedAtMs": 1700000002000,
+                    },
+                )
+                self.assertNotIn("grouping", chunk0[1])
+                self.assertNotIn("contentHeightHint", chunk0[1])
+                # Missing entry b3 uses documented default type=2 and no invented fields
+                self.assertEqual(chunk0[2], {"bubbleId": "b3", "type": 2})
+                # Unrelated conversation chunk untouched
+                self.assertEqual(
+                    cdb.get_json(f"composerConvHeaders:{other_cid}:0000"),
+                    [{"bubbleId": "other-b1", "type": 1}],
+                )
+
+            # Repeated import (idempotency & duplicate prevention)
+            added, deleted = importer._sync_composer_conv_headers(
+                env.global_db, cid, snap["bubbleEntries"], snap["composerData"], replace_existing=False
+            )
+            self.assertEqual((added, deleted), (0, 0))
+            self.assertTrue(
+                importer.import_snapshot(snap_path, proj, target_workspace_dir=ws_dir, replace_existing=True)
+            )
+            with db.CursorDB(env.global_db) as cdb:
+                chunk0_after = cdb.get_json(f"composerConvHeaders:{cid}:0000")
+                self.assertEqual(chunk0_after, chunk0)
+
+    def test_chunk_boundaries_255_256_257_multiple_chunks_and_zero_pad_preservation(self):
+        cid = "23232323-2323-2323-2323-232323232323"
+        with TempCursorEnv() as env:
+            # Verify boundaries 255 -> 1 chunk, 256 -> 1 chunk, 257 -> 2 chunks, 520 -> 3 chunks
+            for count, expected_lengths in (
+                (255, [255]),
+                (256, [256]),
+                (257, [256, 1]),
+                (520, [256, 256, 8]),
+            ):
+                bubbles = {
+                    f"b-{i:04d}": {"type": 1 if i % 2 == 0 else 2, "startedAtMs": 1000 + i}
+                    for i in range(count)
+                }
+                importer._sync_composer_conv_headers(
+                    env.global_db, cid, bubbles, replace_existing=True
+                )
+                with db.CursorDB(env.global_db) as cdb:
+                    keys = sorted(cdb.list_keys(f"composerConvHeaders:{cid}:"))
+                    self.assertEqual(
+                        keys,
+                        [f"composerConvHeaders:{cid}:{idx:04d}" for idx in range(len(expected_lengths))],
+                    )
+                    actual_lengths = [len(cdb.get_json(k)) for k in keys]
+                    self.assertEqual(actual_lengths, expected_lengths)
+
+            # Verify existing 6-digit zero-padding width is preserved when already present
+            cid6 = "24242424-2424-2424-2424-242424242424"
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_json(f"composerConvHeaders:{cid6}:000000", [{"bubbleId": "b-0000", "type": 1}])
+            bubbles_257 = {f"b-{i:04d}": {"type": 2, "startedAtMs": 2000 + i} for i in range(257)}
+            importer._sync_composer_conv_headers(env.global_db, cid6, bubbles_257, replace_existing=True)
+            with db.CursorDB(env.global_db) as cdb:
+                keys6 = sorted(cdb.list_keys(f"composerConvHeaders:{cid6}:"))
+                self.assertEqual(
+                    keys6,
+                    [f"composerConvHeaders:{cid6}:000000", f"composerConvHeaders:{cid6}:000001"],
+                )
+
+    def test_obsolete_trailing_chunks_removed_only_for_target_conversation(self):
+        cid = "25252525-2525-2525-2525-252525252525"
+        other_cid = "26262626-2626-2626-2626-262626262626"
+        proj = "/Users/dev/trailing-chunks"
+
+        with TempCursorEnv() as env:
+            ws_dir = env.create_workspace("wstc01", proj, migrated=True)
+            # Seed 3 sparse chunks (0000, 0001, 0002) for target cid + 3 chunks for other_cid
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_batch([
+                    (f"composerData:{cid}", json.dumps({"composerId": cid, "name": "Shrink", "fullConversationHeadersOnly": []})),
+                    (f"bubbleId:{cid}:b1", json.dumps({"type": 1})),
+                    (f"bubbleId:{cid}:b_stale", json.dumps({"type": 2})),
+                    (f"composerConvHeaders:{cid}:0000", json.dumps([{"bubbleId": "b1", "type": 1, "contentHeightHint": 99}])),
+                    (f"composerConvHeaders:{cid}:0001", json.dumps([{"bubbleId": "b_stale", "type": 2}])),
+                    (f"composerConvHeaders:{cid}:0002", json.dumps([{"bubbleId": "b_stale2", "type": 2}])),
+                    (f"composerConvHeaders:{other_cid}:0000", json.dumps([{"bubbleId": "o0", "type": 1}])),
+                    (f"composerConvHeaders:{other_cid}:0001", json.dumps([{"bubbleId": "o1", "type": 2}])),
+                    (f"composerConvHeaders:{other_cid}:0002", json.dumps([{"bubbleId": "o2", "type": 2}])),
+                ])
+
+            snap = _base_snapshot(
+                composer_id=cid,
+                name="Shrink",
+                headers=[],
+                bubbles={"b1": {"type": 1}, "b2": {"type": 2}},
+                source_path=proj,
+            )
+            p = env.write_snapshot(snap, f"{cid}.json.gz")
+
+            # Diverged under replace_existing=False must refuse and leave chunks untouched
+            self.assertFalse(importer.import_snapshot(p, proj, target_workspace_dir=ws_dir, replace_existing=False))
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertEqual(len(cdb.list_keys(f"composerConvHeaders:{cid}:")), 3)
+
+            # Under replace_existing=True, stale entries pruned and obsolete chunks 0001/0002 deleted
+            self.assertTrue(importer.import_snapshot(p, proj, target_workspace_dir=ws_dir, replace_existing=True))
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertEqual(
+                    cdb.list_keys(f"composerConvHeaders:{cid}:"),
+                    [f"composerConvHeaders:{cid}:0000"],
+                )
+                chunk0 = cdb.get_json(f"composerConvHeaders:{cid}:0000")
+                self.assertEqual(chunk0[0], {"bubbleId": "b1", "type": 1, "contentHeightHint": 99})
+                self.assertEqual(chunk0[1], {"bubbleId": "b2", "type": 2})
+                # Other conversation's chunks completely untouched
+                self.assertEqual(len(cdb.list_keys(f"composerConvHeaders:{other_cid}:")), 3)
+
+    def test_conv_headers_transaction_rollback_on_failure(self):
+        cid = "27272727-2727-2727-2727-272727272727"
+        with TempCursorEnv() as env:
+            orig_c0 = [{"bubbleId": "b1", "type": 1}]
+            orig_c1 = [{"bubbleId": "b2", "type": 2}]
+            with db.CursorDB(env.global_db) as cdb:
+                cdb.write_batch([
+                    (f"composerConvHeaders:{cid}:0000", json.dumps(orig_c0)),
+                    (f"composerConvHeaders:{cid}:0001", json.dumps(orig_c1)),
+                ])
+
+            # Passing an unserializable value in write_items triggers ProgrammingError mid-transaction
+            with db.CursorDB(env.global_db) as cdb:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    cdb.write_and_delete_batch(
+                        [(f"composerConvHeaders:{cid}:0000", {"bad": True})],
+                        [f"composerConvHeaders:{cid}:0001"],
+                        table="cursorDiskKV",
+                    )
+
+            # Both original chunks must remain intact after rollback
+            with db.CursorDB(env.global_db) as cdb:
+                self.assertEqual(cdb.get_json(f"composerConvHeaders:{cid}:0000"), orig_c0)
+                self.assertEqual(cdb.get_json(f"composerConvHeaders:{cid}:0001"), orig_c1)
+
+    def test_conv_headers_sync_respects_sandbox_isolation(self):
+        cid = "28282828-2828-2828-2828-282828282828"
+        proj = "/Users/dev/sb-conv-headers"
+
+        with tempfile.TemporaryDirectory(prefix="cursaves-sb-ch-") as tmp:
+            tmp_path = Path(tmp)
+            sandbox = tmp_path / "sandbox"
+            global_dir = sandbox / "User" / "globalStorage"
+            ws_dir = sandbox / "User" / "workspaceStorage" / "wssbch"
+            global_dir.mkdir(parents=True)
+            ws_dir.mkdir(parents=True)
+            global_db = global_dir / "state.vscdb"
+            ws_db = ws_dir / "state.vscdb"
+            _create_empty_vscdb(global_db)
+            _create_empty_vscdb(ws_db)
+            (ws_dir / "workspace.json").write_text(json.dumps({"folder": f"file://{proj}"}), encoding="utf-8")
+            with db.CursorDB(ws_db) as wcdb:
+                wcdb.write_json("composer.composerData", {"selectedComposerIds": []}, table="ItemTable")
+            with db.CursorDB(global_db) as gcdb:
+                gcdb.write_json(f"composerConvHeaders:{cid}:0000", [{"bubbleId": "b1", "type": 1, "contentHeightHint": 55}])
+
+            snap = _base_snapshot(
+                composer_id=cid,
+                bubbles={"b1": {"type": 1}, "b2": {"type": 2, "startedAtMs": 5000}},
+                source_path=proj,
+            )
+            snap_path = tmp_path / f"{cid}.json.gz"
+            with gzip.open(snap_path, "wt", encoding="utf-8") as f:
+                json.dump(snap, f)
+
+            with paths.sandbox_context(sandbox):
+                self.assertTrue(
+                    importer.import_snapshot(snap_path, proj, target_workspace_dir=ws_dir, replace_existing=True)
+                )
+
+            with db.CursorDB(global_db) as gcdb:
+                chunk0 = gcdb.get_json(f"composerConvHeaders:{cid}:0000")
+                self.assertEqual(
+                    chunk0,
+                    [
+                        {"bubbleId": "b1", "type": 1, "contentHeightHint": 55},
+                        {"bubbleId": "b2", "type": 2, "startedAtMs": 5000},
+                    ],
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

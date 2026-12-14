@@ -1032,6 +1032,182 @@ def format_preflight_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_CONV_HEADER_CHUNK_SIZE = 256
+_CONV_HEADER_DEFAULT_PAD_WIDTH = 4
+# Safe fallback bubble type when an imported bubble record omits "type"
+# (Cursor bubble types: 1 = user, 2 = assistant).
+_DEFAULT_CONV_HEADER_TYPE = 2
+_CONV_HEADER_OPTIONAL_FIELDS = (
+    "serverBubbleId",
+    "createdAt",
+    "startedAtMs",
+    "completedAtMs",
+)
+
+
+def _parse_bubble_timestamp_ms(value: Any) -> Optional[float]:
+    """Parse a bubble timestamp (epoch ms int/float or ISO-8601 string) to float ms."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str) and value:
+        try:
+            iso = value[:-1] + "+00:00" if value.endswith("Z") else value
+            return datetime.fromisoformat(iso).timestamp() * 1000.0
+        except ValueError:
+            return None
+    return None
+
+
+def _build_conv_header_from_bubble(bubble_id: str, bubble_data: Any) -> dict[str, Any]:
+    """Conservatively construct a ``composerConvHeaders`` entry from a bubble record.
+
+    Preserves ``bubbleId``, ``type`` (defaulting to ``_DEFAULT_CONV_HEADER_TYPE = 2``
+    only when missing), and optional ``serverBubbleId``, ``createdAt``,
+    ``startedAtMs``, and ``completedAtMs`` when present. Never invents derived UI
+    metadata such as ``grouping`` or ``contentHeightHint``.
+    """
+    header: dict[str, Any] = {"bubbleId": bubble_id}
+    if isinstance(bubble_data, dict):
+        btype = bubble_data.get("type")
+        header["type"] = btype if btype is not None else _DEFAULT_CONV_HEADER_TYPE
+        for field in _CONV_HEADER_OPTIONAL_FIELDS:
+            val = bubble_data.get(field)
+            if val is not None:
+                header[field] = val
+    else:
+        header["type"] = _DEFAULT_CONV_HEADER_TYPE
+    return header
+
+
+def _sync_composer_conv_headers(
+    global_db_path: Path,
+    composer_id: str,
+    bubble_entries: dict[str, Any],
+    composer_data: Optional[dict[str, Any]] = None,
+    replace_existing: bool = False,
+) -> tuple[int, int]:
+    """Synchronize ``composerConvHeaders:{composer_id}:{chunk}`` chunks in global DB.
+
+    - Preserves every existing header entry and all of its metadata verbatim.
+      (Under ``replace_existing=True``, excludes entries whose ``bubbleId`` is
+      no longer in ``bubble_entries`` because those stale bubbles were deleted.)
+    - Identifies missing entries by ``bubbleId`` without duplicating existing ones.
+    - Appends conservatively generated headers for missing bubbles in deterministic
+      order (``fullConversationHeadersOnly`` position -> timestamp -> ``bubbleId``).
+    - Rebuilds chunks in groups of 256 using the existing zero-padded chunk width
+      (defaulting to 4 digits, e.g., ``0000``, ``0001``).
+    - Removes obsolete trailing chunks strictly for ``composer_id`` in the same
+      SQLite transaction as the chunk writes.
+    - Idempotent: performs zero writes if existing chunks already match.
+
+    Returns ``(added_count, deleted_chunk_count)``.
+    """
+    prefix = f"composerConvHeaders:{composer_id}:"
+    cdb = db.CursorDB(global_db_path)
+    try:
+        existing_keys = cdb.list_keys(prefix, table="cursorDiskKV")
+        if not existing_keys and not bubble_entries:
+            return 0, 0
+
+        numeric_chunks: list[tuple[int, str, str]] = []
+        for key in existing_keys:
+            suffix = key[len(prefix):]
+            if suffix.isdigit():
+                numeric_chunks.append((int(suffix), suffix, key))
+        numeric_chunks.sort(key=lambda item: item[0])
+
+        pad_width = max(
+            (len(suffix) for _, suffix, _ in numeric_chunks),
+            default=_CONV_HEADER_DEFAULT_PAD_WIDTH,
+        )
+
+        # Read existing chunks in chunk-index order and preserve entries + metadata
+        existing_raw_by_key: dict[str, Any] = {}
+        preserved_entries: list[Any] = []
+        seen_bubble_ids: set[str] = set()
+        for _, _, key in numeric_chunks:
+            chunk_val = cdb.get_json(key, table="cursorDiskKV")
+            existing_raw_by_key[key] = chunk_val
+            if not isinstance(chunk_val, list):
+                continue
+            for entry in chunk_val:
+                if isinstance(entry, dict) and isinstance(entry.get("bubbleId"), str) and entry["bubbleId"]:
+                    bid = entry["bubbleId"]
+                    if bid in seen_bubble_ids:
+                        continue
+                    if replace_existing and bid not in bubble_entries:
+                        continue
+                    seen_bubble_ids.add(bid)
+                    preserved_entries.append(entry)
+                elif not replace_existing:
+                    preserved_entries.append(entry)
+
+        # Build ordering hint from composerData.fullConversationHeadersOnly if present
+        header_order: dict[str, int] = {}
+        if isinstance(composer_data, dict):
+            raw_headers = composer_data.get("fullConversationHeadersOnly")
+            if isinstance(raw_headers, list):
+                for idx, h in enumerate(raw_headers):
+                    if isinstance(h, dict):
+                        bid = h.get("bubbleId")
+                        if isinstance(bid, str) and bid and bid not in header_order:
+                            header_order[bid] = idx
+
+        missing_ids = [bid for bid in bubble_entries if bid not in seen_bubble_ids]
+
+        def _missing_sort_key(bid: str) -> tuple[int, int, int, float, str]:
+            in_header_order = 0 if bid in header_order else 1
+            header_idx = header_order.get(bid, 0)
+            bdata = bubble_entries.get(bid)
+            ts: Optional[float] = None
+            if isinstance(bdata, dict):
+                for ts_field in ("startedAtMs", "createdAt", "completedAtMs"):
+                    ts = _parse_bubble_timestamp_ms(bdata.get(ts_field))
+                    if ts is not None:
+                        break
+            has_ts = 0 if ts is not None else 1
+            return (in_header_order, header_idx, has_ts, ts if ts is not None else 0.0, bid)
+
+        missing_ids.sort(key=_missing_sort_key)
+        new_entries = [
+            _build_conv_header_from_bubble(bid, bubble_entries[bid])
+            for bid in missing_ids
+        ]
+
+        all_headers = preserved_entries + new_entries
+
+        # Rebuild chunks in groups of 256 using the detected zero-padded format
+        new_chunks: list[tuple[str, list[Any]]] = []
+        for chunk_idx, start in enumerate(range(0, len(all_headers), _CONV_HEADER_CHUNK_SIZE)):
+            chunk_key = f"{prefix}{chunk_idx:0{pad_width}d}"
+            new_chunks.append((chunk_key, all_headers[start:start + _CONV_HEADER_CHUNK_SIZE]))
+
+        new_chunk_key_set = {k for k, _ in new_chunks}
+        obsolete_keys = [k for k in existing_keys if k not in new_chunk_key_set]
+
+        # Idempotency check: skip DB write if every chunk already matches and no obsolete chunks exist
+        needs_write = bool(obsolete_keys)
+        if not needs_write:
+            for chunk_key, chunk_list in new_chunks:
+                if existing_raw_by_key.get(chunk_key) != chunk_list:
+                    needs_write = True
+                    break
+
+        if not needs_write:
+            return 0, 0
+
+        write_items = [
+            (chunk_key, json.dumps(chunk_list, separators=(",", ":")))
+            for chunk_key, chunk_list in new_chunks
+        ]
+        deleted_count = cdb.write_and_delete_batch(
+            write_items, obsolete_keys, table="cursorDiskKV"
+        )
+        return len(new_entries), deleted_count
+    finally:
+        cdb.close()
+
+
 def import_snapshot(
     snapshot_path: Path,
     target_project_path: str,
@@ -1342,6 +1518,27 @@ def import_snapshot(
         return False
     finally:
         global_cdb.close()
+
+    # ── Step 2b: Synchronize composerConvHeaders cache chunks ───────
+    try:
+        _sync_composer_conv_headers(
+            global_db_path,
+            composer_id,
+            bubble_entries,
+            composer_data=composer_data,
+            replace_existing=replace_existing,
+        )
+    except Exception as exc:
+        print(
+            f"  ERROR: Failed synchronizing composerConvHeaders cache (transaction rolled back): {exc}",
+            file=sys.stderr,
+        )
+        if global_backup_path is not None:
+            print(
+                f"  Recovery: restore global DB backup from {global_backup_path}",
+                file=sys.stderr,
+            )
+        return False
 
     # ── Step 3: Register conversation in workspace DB ───────────────
     ws_backup_path: Optional[Path] = None
