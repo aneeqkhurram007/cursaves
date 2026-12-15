@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, unquote
 
-from . import content, db, paths
+from . import agent_store, content, db, paths
 
 
 def _get_shard_paths(base_path: Path) -> list[Path]:
@@ -1302,6 +1302,7 @@ def import_snapshot(
     target_workspace_dir: Optional[Path] = None,
     skip_backup: bool = False,
     replace_existing: bool = False,
+    reset_agent_store: bool = False,
 ) -> bool:
     """Import a conversation snapshot into Cursor's databases.
 
@@ -1318,10 +1319,20 @@ def import_snapshot(
             composerId in a single transaction (preserving shared contentBlobs
             and agentBlobs), updates sidebar metadata in-place, and backs up
             any conflicting local transcript before replacing it.
+        reset_agent_store: After a successful import, move Grok Build's own
+            copy of this chat aside so the app rebuilds it from the import.
 
     Returns True on success (or safe no-op skip), False on validation error,
     conflict refusal, write failure, or verification failure.
     """
+    if reset_agent_store and agent_store.is_daemon_running():
+        print(
+            "Error: the Grok Build agent host is still running. Quit Grok Build, "
+            "then run: pkill -f agent-host",
+            file=sys.stderr,
+        )
+        return False
+
     # ── Step 0: Load, validate, and decode untrusted snapshot before any writes ─
     try:
         snapshot = read_snapshot_file(snapshot_path)
@@ -1753,6 +1764,13 @@ def import_snapshot(
         final_summary = content.summarize_local_content(verify_cdb, composer_id, written)
     finally:
         verify_cdb.close()
+
+    if reset_agent_store:
+        moved = agent_store.reset_agent_store(global_db_path, composer_id)
+        if moved:
+            print(f"  Moved old agent store aside to {moved[0].parent}")
+        else:
+            print(f"  No old agent store found under {agent_store.get_store_root()}")
 
     # ── Step 5: Restore transcript if present and target dir exists ─
     transcript_ok, transcript_status = _restore_transcript(
