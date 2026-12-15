@@ -1928,6 +1928,10 @@ def main():
             sp.add_argument("--sandbox-root", default=None, help="Import into a sandbox copy")
             sp.add_argument("--force", action="store_true", help="Skip the app-running check")
             sp.add_argument(
+                "--dry-run", action="store_true",
+                help="Show what would be imported (asks about conflicts) without changing anything",
+            )
+            sp.add_argument(
                 "--no-reset-agent-store", action="store_true",
                 help="Do not move Grok Build's own copy of imported chats aside",
             )

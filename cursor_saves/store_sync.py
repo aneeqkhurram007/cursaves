@@ -216,6 +216,9 @@ def cmd_spull(args):
         project_id = args.project_id or paths.get_project_identifier(project_path)
         st = chat_store.Store(Path(args.store_dir) if args.store_dir else None)
         todo = plan_pull(st, project_id, only=set(args.chat) or None, policy=_policy(args))
+        if args.dry_run:
+            print(f"\nDry run: {len(todo)} chat(s) would be imported. Nothing was changed.")
+            return
         ok = failed = 0
         for manifest, name in todo:
             print(f"Importing {name}...")
