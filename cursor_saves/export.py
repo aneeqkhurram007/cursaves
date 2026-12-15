@@ -383,28 +383,76 @@ def _extract_agent_blob_ids(conv_data: dict) -> set[str]:
     return blob_ids
 
 
+def _iter_blob_refs(data: bytes, depth: int = 0):
+    """Yield every 32-byte value in a protobuf message, including nested ones.
+
+    Returns silently on bytes that are not protobuf (e.g. JSON blobs).
+    Candidates are only treated as blob IDs if the DB actually has them.
+    """
+
+    def _varint(offset: int) -> tuple[int, int]:
+        result = shift = 0
+        while offset < len(data) and shift < 70:
+            byte = data[offset]
+            result |= (byte & 0x7F) << shift
+            offset += 1
+            if not byte & 0x80:
+                return result, offset
+            shift += 7
+        raise ValueError("bad varint")
+
+    i = 0
+    try:
+        while i < len(data):
+            tag, i = _varint(i)
+            wire_type = tag & 0x07
+            if wire_type == 0:
+                _, i = _varint(i)
+            elif wire_type == 1:
+                i += 8
+            elif wire_type == 5:
+                i += 4
+            elif wire_type == 2:
+                length, i = _varint(i)
+                value = data[i : i + length]
+                if len(value) != length:
+                    return
+                i += length
+                if length == 32:
+                    yield value.hex()
+                if depth < 16:
+                    yield from _iter_blob_refs(value, depth + 1)
+            else:
+                return
+    except ValueError:
+        return
+
+
 def _extract_agent_blobs(
     conv_data: dict,
     cdb: "db.CursorDB",
 ) -> dict[str, str]:
-    """Fetch agentKv blob entries referenced by a conversation.
+    """Fetch all agentKv blobs reachable from a conversation.
 
-    Returns a dict mapping hex blob IDs to their base64-encoded values.
-    Values are stored as binary in the DB; we base64-encode them for JSON
-    serialization in the snapshot.
+    conversationState references blobs (e.g. turns) which in turn reference
+    further blobs (messages, steps), so follow references transitively.
+    Values are base64-encoded for JSON serialization in the snapshot.
     """
     import base64
 
-    blob_ids = _extract_agent_blob_ids(conv_data)
-    if not blob_ids:
-        return {}
-
+    pending = list(_extract_agent_blob_ids(conv_data))
+    seen = set(pending)
     blobs: dict[str, str] = {}
-    for bid in blob_ids:
-        key = f"agentKv:blob:{bid}"
-        val = cdb.get_item_binary(key, table="cursorDiskKV")
-        if val is not None:
-            blobs[bid] = base64.b64encode(val).decode("ascii")
+    while pending:
+        bid = pending.pop()
+        val = cdb.get_item_binary(f"agentKv:blob:{bid}", table="cursorDiskKV")
+        if val is None:
+            continue
+        blobs[bid] = base64.b64encode(val).decode("ascii")
+        for ref in _iter_blob_refs(bytes(val)):
+            if ref not in seen:
+                seen.add(ref)
+                pending.append(ref)
     return blobs
 
 
