@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 FORMAT = 4
+MAX_PACK_RAW = 120_000_000
 _SIMPLE_MAPS = ("bubbleEntries", "contentBlobs", "checkpoints", "messageContexts")
 
 
@@ -98,6 +99,7 @@ class Store:
     def __init__(self, root: Optional[Path] = None):
         self.root = Path(root) if root else default_store_dir()
         self.packs = self.root / "packs"
+        self.max_pack_raw = MAX_PACK_RAW
         self._index: Optional[dict[str, dict[str, str]]] = None
         self._cache: dict[str, dict] = {}
 
@@ -127,9 +129,26 @@ class Store:
         return self._pack(pack)[kind][key]
 
     # ── write ───────────────────────────────────────────────────────
-    def _write_pack(self, objects: dict[str, Any], agent: dict[str, str]) -> Optional[str]:
-        if not objects and not agent:
-            return None
+    def _write_packs(self, objects: dict[str, Any], agent: dict[str, str]) -> list[str]:
+        """Write new objects as one or more packs, each under ~MAX_PACK_RAW bytes
+        uncompressed so a single file stays well below GitHub's 100 MB limit."""
+        names: list[str] = []
+        cur_o: dict[str, Any] = {}
+        cur_a: dict[str, str] = {}
+        size = 0
+        items = [("o", k, v) for k, v in objects.items()] + [("a", k, v) for k, v in agent.items()]
+        for kind, key, value in items:
+            cost = len(value) if kind == "a" else len(json.dumps(value, separators=(",", ":")))
+            if size and size + cost > self.max_pack_raw:
+                names.append(self._write_pack(cur_o, cur_a))
+                cur_o, cur_a, size = {}, {}, 0
+            (cur_o if kind == "o" else cur_a)[key] = value
+            size += cost
+        if cur_o or cur_a:
+            names.append(self._write_pack(cur_o, cur_a))
+        return names
+
+    def _write_pack(self, objects: dict[str, Any], agent: dict[str, str]) -> str:
         self.packs.mkdir(parents=True, exist_ok=True)
         name = f"pack-{uuid.uuid4().hex[:16]}"
         final = self.packs / f"{name}.json.gz"
@@ -179,7 +198,7 @@ class Store:
                 new_agent[bid] = b64
         manifest["agentBlobs"] = sorted(agent_ids)
 
-        pack = self._write_pack(new_objects, new_agent)
+        packs = self._write_packs(new_objects, new_agent)
         project = manifest.get("projectIdentifier") or "unknown-project"
         path = self.root / "chats" / project / f"{manifest['composerId']}.json.gz"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -188,7 +207,7 @@ class Store:
             json.dump(manifest, f, separators=(",", ":"))
         os.replace(tmp, path)  # manifest last: it only ever points at stored objects
         stats = {
-            "pack": pack,
+            "packs": packs,
             "new_objects": len(new_objects),
             "new_agent_blobs": len(new_agent),
             "reused": sum(len(manifest[m]) for m in _SIMPLE_MAPS) - len(new_objects)

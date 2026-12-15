@@ -455,7 +455,7 @@ def cmd_pack(args):
             )
             continue
         path, stats = st.save_chat(snap)
-        pack_size = (st.packs / f"{stats['pack']}.json.gz").stat().st_size if stats["pack"] else 0
+        pack_size = sum((st.packs / f"{n}.json.gz").stat().st_size for n in stats["packs"])
         print(
             f"{snap['composerId']}: {relation} vs stored | new objects {stats['new_objects']}, "
             f"new agent blobs {stats['new_agent_blobs']}, reused {stats['reused']} | "
@@ -1905,6 +1905,29 @@ def main():
     )
     add_project_args(p_checkpoint)
     p_checkpoint.set_defaults(func=cmd_checkpoint)
+
+    from . import store_sync
+
+    for name, func, helptext in (
+        ("spush", store_sync.cmd_spush, "Push chats through the incremental store"),
+        ("spull", store_sync.cmd_spull, "Pull chats from the incremental store and import them"),
+    ):
+        sp = subparsers.add_parser(name, help=helptext)
+        add_project_args(sp)
+        sp.add_argument("--store-dir", default=None, help="Store directory (default ~/.cursaves/store)")
+        sp.add_argument(
+            "--on-conflict", choices=["ask", "keep-existing", "take-new"], default="ask",
+            help="When both sides changed a chat: ask (default), keep the existing copy, or replace it",
+        )
+        if name == "spush":
+            sp.add_argument("-s", "--select", action="store_true", help="Choose workspace interactively")
+            sp.add_argument("--all", dest="all_chats", action="store_true", help="All chats, no prompt")
+        else:
+            sp.add_argument("--chat", action="append", default=[], help="Only this chat ID (repeatable)")
+            sp.add_argument("--project-id", default=None, help="Stored project ID to pull from")
+            sp.add_argument("--sandbox-root", default=None, help="Import into a sandbox copy")
+            sp.add_argument("--force", action="store_true", help="Skip the app-running check")
+        sp.set_defaults(func=func)
 
     p_pack = subparsers.add_parser(
         "pack", help="Store snapshot(s) incrementally (append-only packs + manifest)"

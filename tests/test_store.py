@@ -49,7 +49,7 @@ class StoreTests(unittest.TestCase):
             st = store.Store(Path(tmp))
             st.save_chat(_snap([1], 5))
             _, stats = store.Store(Path(tmp)).save_chat(_snap([1], 5))
-            self.assertIsNone(stats["pack"])
+            self.assertEqual(stats["packs"], [])
             self.assertEqual(len(list(Path(tmp, "packs").glob("pack-*.json.gz"))), 1)
 
     def test_compare_turns(self):
@@ -79,3 +79,16 @@ class StoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PackSplitTests(unittest.TestCase):
+    def test_large_chats_are_split_into_several_packs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            st = store.Store(Path(tmp))
+            st.max_pack_raw = 500
+            snap = _snap([1, 2], 200)
+            path, stats = st.save_chat(snap)
+            self.assertGreater(len(stats["packs"]), 3)
+            again = store.Store(Path(tmp)).load_chat(path)
+            self.assertEqual(again["bubbleEntries"], snap["bubbleEntries"])
+            self.assertEqual(again["agentBlobs"], snap["agentBlobs"])

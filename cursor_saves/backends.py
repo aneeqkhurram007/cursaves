@@ -69,10 +69,12 @@ class GitBackend(SyncBackend):
         return self._reset_to_origin()
 
     def push(self, snapshots_dir: Path) -> bool:
-        subprocess.run(
-            ["git", "add", "snapshots/"],
-            cwd=str(self.sync_dir), capture_output=True,
-        )
+        for tracked in ("snapshots", "store"):
+            if (self.sync_dir / tracked).exists():
+                subprocess.run(
+                    ["git", "add", f"{tracked}/"],
+                    cwd=str(self.sync_dir), capture_output=True,
+                )
         result = subprocess.run(
             ["git", "diff", "--cached", "--quiet"],
             cwd=str(self.sync_dir), capture_output=True,
