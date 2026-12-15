@@ -24,7 +24,15 @@ def _get_shard_paths(base_path: Path) -> list[Path]:
 
 
 def read_snapshot_file(path: Path) -> dict:
-    """Read a snapshot file (supports .json, .json.gz, and sharded .json.gz.NN)."""
+    """Read a snapshot file (supports .json, .json.gz, and sharded .json.gz.NN).
+
+    Also accepts a format-4 store manifest, which is rebuilt from its packs.
+    """
+    if path.suffix == ".gz" and path.parent.parent.name == "chats" and path.exists():
+        from . import store as _store
+
+        if _store.is_manifest(path):
+            return _store.store_for_manifest(path).load_chat(path)
     if path.suffix == ".gz":
         # Check for shards first
         shards = _get_shard_paths(path)

@@ -430,6 +430,39 @@ def cmd_checkpoint(args):
     print("Run 'git add snapshots/ && git commit -m \"checkpoint\"' to commit.")
 
 
+def cmd_pack(args):
+    """Store snapshots incrementally (packs + manifest) and report what was new."""
+    from . import store as chat_store
+
+    st = chat_store.Store(Path(args.store_dir) if args.store_dir else None)
+    for file in args.files:
+        snap = read_snapshot_file(Path(file))
+        project = snap.get("projectIdentifier") or "unknown-project"
+        prev_path = st.root / "chats" / project / f"{snap['composerId']}.json.gz"
+        relation = "new"
+        if prev_path.exists():
+            prev = st.load_chat(prev_path)
+            relation = chat_store.compare_turns(
+                chat_store.conversation_turns(prev["composerData"]),
+                chat_store.conversation_turns(snap["composerData"]),
+            )
+        if relation in ("diverged", "local_ahead") and not args.overwrite:
+            why = "both sides changed" if relation == "diverged" else "the stored copy is newer"
+            print(
+                f"{snap['composerId']}: NOT stored: {why}. Keeping the stored copy; "
+                f"re-run with --overwrite to replace it with this one.",
+                file=sys.stderr,
+            )
+            continue
+        path, stats = st.save_chat(snap)
+        pack_size = (st.packs / f"{stats['pack']}.json.gz").stat().st_size if stats["pack"] else 0
+        print(
+            f"{snap['composerId']}: {relation} vs stored | new objects {stats['new_objects']}, "
+            f"new agent blobs {stats['new_agent_blobs']}, reused {stats['reused']} | "
+            f"pack {pack_size / 1e6:.2f} MB, manifest {path.stat().st_size / 1e6:.2f} MB"
+        )
+
+
 def cmd_import(args):
     """Import conversation snapshots."""
     sandbox_root_arg = getattr(args, "sandbox_root", None)
@@ -1872,6 +1905,17 @@ def main():
     )
     add_project_args(p_checkpoint)
     p_checkpoint.set_defaults(func=cmd_checkpoint)
+
+    p_pack = subparsers.add_parser(
+        "pack", help="Store snapshot(s) incrementally (append-only packs + manifest)"
+    )
+    p_pack.add_argument("files", nargs="+", help="Snapshot .json.gz file(s) to store")
+    p_pack.add_argument("--store-dir", default=None, help="Store directory (default ~/.cursaves/store)")
+    p_pack.add_argument(
+        "--overwrite", action="store_true",
+        help="Replace the stored chat even if it diverged or is newer than this snapshot",
+    )
+    p_pack.set_defaults(func=cmd_pack)
 
     # ── import ──────────────────────────────────────────────────────
     p_import = subparsers.add_parser("import", help="Import conversation snapshots")
