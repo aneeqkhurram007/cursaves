@@ -219,7 +219,14 @@ def cmd_spull(args):
         ok = failed = 0
         for manifest, name in todo:
             print(f"Importing {name}...")
-            if import_snapshot(manifest, project_path, target_workspace_dir=workspace_dir, replace_existing=True):
+            # Always reset Grok Build's own copy of an imported chat, even in a sandbox
+            # (the store is shared with the real profile); otherwise the app merges
+            # its stale copy with the import.
+            reset = False if args.no_reset_agent_store else True
+            if import_snapshot(
+                manifest, project_path, target_workspace_dir=workspace_dir,
+                replace_existing=True, reset_agent_store=reset,
+            ):
                 ok += 1
             else:
                 failed += 1

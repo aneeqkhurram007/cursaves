@@ -1927,6 +1927,10 @@ def main():
             sp.add_argument("--project-id", default=None, help="Stored project ID to pull from")
             sp.add_argument("--sandbox-root", default=None, help="Import into a sandbox copy")
             sp.add_argument("--force", action="store_true", help="Skip the app-running check")
+            sp.add_argument(
+                "--no-reset-agent-store", action="store_true",
+                help="Do not move Grok Build's own copy of imported chats aside",
+            )
         sp.set_defaults(func=func)
 
     p_pack = subparsers.add_parser(
