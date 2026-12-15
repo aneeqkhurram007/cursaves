@@ -34,7 +34,15 @@ def is_daemon_running() -> bool:
         result = subprocess.run(["ps", "-axo", "args"], capture_output=True, text=True)
     except FileNotFoundError:
         return False
-    return result.returncode == 0 and "agent-host" in result.stdout
+    if result.returncode != 0:
+        return False
+    me = str(os.getpid())
+    ignore = ("pkill", "pgrep", "grep", "cursaves", "cursor_saves", "python", "bash", "zsh", " sh ")
+    return any(
+        "agent-host" in line and not any(word in line for word in ignore)
+        for line in result.stdout.splitlines()
+        if me not in line.split()[:1]
+    )
 
 
 def reset_agent_store(global_db_path: Path, composer_id: str) -> list[Path]:

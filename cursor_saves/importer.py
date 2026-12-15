@@ -1302,7 +1302,7 @@ def import_snapshot(
     target_workspace_dir: Optional[Path] = None,
     skip_backup: bool = False,
     replace_existing: bool = False,
-    reset_agent_store: bool = False,
+    reset_agent_store: Optional[bool] = None,
 ) -> bool:
     """Import a conversation snapshot into Cursor's databases.
 
@@ -1321,17 +1321,16 @@ def import_snapshot(
             any conflicting local transcript before replacing it.
         reset_agent_store: After a successful import, move Grok Build's own
             copy of this chat aside so the app rebuilds it from the import.
+            None (default) = automatic: on when a Grok Build agent store
+            exists on this machine. False disables it.
 
     Returns True on success (or safe no-op skip), False on validation error,
     conflict refusal, write failure, or verification failure.
     """
-    if reset_agent_store and agent_store.is_daemon_running():
-        print(
-            "Error: the Grok Build agent host is still running. Quit Grok Build, "
-            "then run: pkill -f agent-host",
-            file=sys.stderr,
+    if reset_agent_store is None:
+        reset_agent_store = (
+            paths.get_sandbox_root() is None and agent_store.get_store_root().exists()
         )
-        return False
 
     # ── Step 0: Load, validate, and decode untrusted snapshot before any writes ─
     try:
@@ -1598,6 +1597,14 @@ def import_snapshot(
         )
     for bid, raw_bytes in decoded_agent_blobs.items():
         write_items.append((f"agentKv:blob:{bid}", raw_bytes))
+
+    if reset_agent_store and agent_store.is_daemon_running():
+        print(
+            "  Error: the Grok Build agent host is still running, so this chat was NOT "
+            "imported. Quit Grok Build, run: pkill -f agent-host, then retry.",
+            file=sys.stderr,
+        )
+        return False
 
     # ── Step 1: Backup global DB ────────────────────────────────────
     global_backup_path: Optional[Path] = None

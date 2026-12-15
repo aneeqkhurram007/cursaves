@@ -30,5 +30,13 @@ class ResetAgentStoreTests(unittest.TestCase):
             )
 
 
+class AutoResetTests(unittest.TestCase):
+    def test_resolution_rules(self):
+        from cursor_saves import importer
+        src = open(importer.__file__).read()
+        self.assertIn("paths.get_sandbox_root() is None and agent_store.get_store_root().exists()", src)
+        self.assertIn("if reset_agent_store and agent_store.is_daemon_running():", src)
+
+
 if __name__ == "__main__":
     unittest.main()

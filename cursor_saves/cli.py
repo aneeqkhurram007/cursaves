@@ -494,7 +494,11 @@ def cmd_import(args):
                     project_path,
                     target_workspace_dir=workspace_dir,
                     replace_existing=replace_existing,
-                    reset_agent_store=getattr(args, "reset_agent_store", False),
+                    reset_agent_store=(
+                        args.reset_agent_store
+                        if isinstance(getattr(args, "reset_agent_store", None), bool)
+                        else None
+                    ),
                 ):
                     print("Done.")
                     if not sandbox_root_arg:
@@ -503,9 +507,6 @@ def cmd_import(args):
                     print("Import failed.", file=sys.stderr)
                     sys.exit(1)
             elif args.all:
-                if getattr(args, "reset_agent_store", False):
-                    print("Error: --reset-agent-store requires --file.", file=sys.stderr)
-                    sys.exit(1)
                 if preflight:
                     user_dir = paths.get_cursor_user_dir()
                     global_db = paths.get_global_db_path()
@@ -1888,10 +1889,15 @@ def main():
     p_import.add_argument(
         "--reset-agent-store", action="store_true",
         help=(
-            "Grok Build: move this chat's own agent store (~/.grok, shared with any "
-            "sandbox) aside after import so the imported history is used (requires --file)"
+            "Grok Build: force moving this chat's own agent store (~/.grok, shared with "
+            "any sandbox) aside after import. Automatic outside --sandbox-root"
         ),
     )
+    p_import.add_argument(
+        "--no-reset-agent-store", dest="reset_agent_store", action="store_false",
+        help="Do not touch Grok Build's agent store (default: automatic when one exists)",
+    )
+    p_import.set_defaults(reset_agent_store=None)
     p_import.add_argument(
         "--sandbox-root", default=None,
         help=(
